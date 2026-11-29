@@ -90,6 +90,30 @@ def _write_mask(path: Path, organ_value: int) -> None:
     Image.fromarray(arr).save(path)
 
 
+def _write_silent_wav(path: Path, n_frames: int) -> None:
+    """写一段覆盖全部帧的 16 kHz 单声道静音 wav。
+
+    Args:
+        path: 目标路径（父目录需已存在）。
+        n_frames: 该句的帧数；按 15 fps 换算成采样点，保证任意帧的居中窗口都落在波形内
+            （越界时 ``extract_audio_segment`` 会补零）。
+
+    Returns:
+        None。副作用：写 wav 文件。
+
+    Note:
+        数据集现在无论 mask 开关都解码音频，假数据缺 wav 会在 ``__getitem__`` 里直接抛错。
+    """
+    import wave
+
+    n_samples = int(round(n_frames * 16000 / 15))  # 16 kHz / 15 fps，与 data.fps 一致的单帧采样数
+    with wave.open(str(path), "wb") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(16000)
+        f.writeframes(b"\x00\x00" * n_samples)
+
+
 def _build_fake_annot16(root: Path) -> Path:
     """按 annot-16 的目录形状生成假数据 + DataFrame CSV。
 
@@ -102,14 +126,17 @@ def _build_fake_annot16(root: Path) -> Path:
     Note:
         每帧图像灰度值 = ``frame_idx + 1``（用来识别窗口里读到的是哪几帧），mask 方块灰度值
         = ``frame_idx % 4 + 1``（用来识别 mask 读到的是哪几帧，且覆盖全部 4 个器官值）。
+        音频也一并写：mask 模式不再跳过 wav 解码。
     """
     rows = []
     for subject in SUBJECTS:
         for task in TASKS:
             image_dir = root / subject / "images" / task
             mask_dir = root / subject / "masks" / task
+            audio_dir = root / subject / "audios"
             image_dir.mkdir(parents=True, exist_ok=True)
             mask_dir.mkdir(parents=True, exist_ok=True)
+            audio_dir.mkdir(parents=True, exist_ok=True)
             for frame in range(FAKE_FRAMES):
                 stem = f"{subject}_{task}_{frame:04d}"
                 _write_image(image_dir / f"{stem}_image.png", frame + 1)
@@ -119,12 +146,13 @@ def _build_fake_annot16(root: Path) -> Path:
                     "task": task,
                     "frame_idx": frame,
                     "image_path": str(image_dir / f"{stem}_image.png"),
-                    # mask 模式下数据集不读音频，给一个不存在的路径即可
-                    "audio_path": str(root / subject / "audios" / f"{subject}_{task}.wav"),
+                    "audio_path": str(audio_dir / f"{subject}_{task}.wav"),
                 }
                 row.update({col: 0 for col in LABEL_COLUMNS})
                 row["Silence"] = 1   # 全帧标 Silence：只需标签列存在，指标不是本测试的重点
                 rows.append(row)
+            # mask 模式也解码音频（为图像+音频+mask 三模态预留），所以假数据必须有 wav
+            _write_silent_wav(audio_dir / f"{subject}_{task}.wav", FAKE_FRAMES)
 
     csv_path = root / "DataFrame-annot-16.csv"
     with csv_path.open("w", newline="", encoding="utf-8") as f:
@@ -158,7 +186,10 @@ def _make_config(root: Path, **overrides) -> dict:
             "audio_sample_rate": 16000,
             "window_frames": 1,
             "seed": 42,
-            "use_mask": True,
+            # 两个键都为 true：oracle 的训练与推理都把真值 mask 当输入；
+            # 新键的解析与旧键兼容语义由 _tmp_verify/test_mask_flags.py 单独覆盖
+            "train_mask": True,
+            "eval_mask": True,
             "mask_values": [1, 2, 3, 4],
         },
         "model": {

@@ -65,6 +65,7 @@ Shared across all pipelines:
 - `data.classification_task`: `""` = multi-task (all 4 heads); otherwise one of `manner|place|voicing|vowel_backness`.
 - `data.window_frames`: `1` = single-frame; `5` = multi-frame (image + audio share the window; must be odd).
 - `data.phonemic_table` must point to `data/Phonemic_Table.xlsx`.
+- 器官 mask 开关：`data.train_mask` / `data.eval_mask`（默认都是 `false`）。训练脚本建的 loader（train **和 val**）按 `train_mask` 解析，评估入口（`inference.py` / `create_timit_dataloader`）只按 `eval_mask` 解析 —— 见 `data/splits.py::resolve_mask_flags` / `resolve_use_mask`，**不要用两者的 OR 判 loader**。只有需要 GT mask 的流水线才打开：`img_mask_oracle` 两个都 `true`（推理也读 mask，不可部署），`img_organ` 是 `train_mask: true` + `eval_mask: false`（推理用预测的软 mask）。旧的 `data.use_mask` 已废弃，只在读历史 ckpt 时兼容成 `(true, true)` 并告警。`mask_values` 是两个开关 OR 为真时必填（4 个器官灰度值，顺序即 one-hot 通道顺序）。mask 模式**不再**跳过音频解码，音频始终是真实波形（为多模态预留）。
 - Image model: `model.image_encoder.model_name` ∈ {vit, ViT-Base, ResNet50}; `model.temporal.temporal_type` ∈ {none, conformer}.
 - Audio model: `model.backbone.model_name` (HF id); `model.encoder.encoder_type` ∈ {attention, conformer}.
 - LR groups: img → `lr_encoder`/`lr_temporal`/`lr_classifier`; wav → `lr_backbone`/`lr_encoder`/`lr_classifier`/`lr_global`.

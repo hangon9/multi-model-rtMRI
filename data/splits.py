@@ -1,3 +1,5 @@
+import warnings
+
 import pandas as pd
 from pathlib import Path
 
@@ -14,6 +16,101 @@ def _get_window_frames(data_cfg: dict) -> int:
         return max(int(data_cfg["window_frames"]), 1)
 
     return 1
+
+
+# ---------------------------------------------------------------------------
+# 器官 mask 开关：data.train_mask / data.eval_mask
+# ---------------------------------------------------------------------------
+# 两个键分别控制「训练脚本建的 loader」与「评估入口建的 loader」是否读取器官 mask。
+# 分开的理由：img_organ 训练期要把 GT mask 当分割监督，推理期只有图像不能读 mask；
+# 而 oracle（img_mask）流水线两处都要读。旧键 data.use_mask 无法表达这层区别。
+
+#: 训练阶段读的键（train/val loader 都按它解析）
+MASK_FLAG_TRAIN = "train_mask"
+#: 评估阶段读的键（inference / evaluate / TIMIT loader 按它解析）
+MASK_FLAG_EVAL = "eval_mask"
+#: 已废弃的旧键：只出现在历史 YAML 与历史 checkpoint 的内嵌 config 里
+MASK_FLAG_LEGACY = "use_mask"
+
+
+def resolve_mask_flags(cfg_data: dict) -> tuple[bool, bool]:
+    """解析本次 run 在训练期与评估期是否需要读器官 mask。
+
+    Args:
+        cfg_data: 完整配置的 ``data`` 块；可以来自 YAML，也可以是 checkpoint 内嵌的
+            历史 config（后者可能只有旧键 ``use_mask``）。
+
+    Returns:
+        ``(train_mask, eval_mask)``。两个键缺失时均为 ``False``，与旧基线（不读 mask）
+        的行为一致。
+
+    Warns:
+        FutureWarning: 出现旧键 ``data.use_mask`` 时告警其已废弃；只在该键单独存在时
+            按历史语义兼容成 ``(True, True)``。
+
+    Note:
+        旧键 ``use_mask`` 的兼容规则：单独出现时视为训练与评估都开——那是 oracle 流水线
+        本来的语义（推理期也把真值 mask 当输入），否则历史 checkpoint 会静默退化成
+        3 通道输入。新旧键混写时新键优先、旧键只告警不生效（不做隐式补齐，避免少写
+        一个键仍然能跑）。``warnings`` 默认过滤器按告警位置去重，所以每进程只打印一次，
+        不会在每折建 loader 时刷屏。
+    """
+    has_new_flag = MASK_FLAG_TRAIN in cfg_data or MASK_FLAG_EVAL in cfg_data
+
+    # 情况一：只有旧键（或什么都没有）。use_mask=True 曾是「训练与推理都读 mask」
+    if not has_new_flag:
+        if bool(cfg_data.get(MASK_FLAG_LEGACY, False)):
+            warnings.warn(
+                f"data.{MASK_FLAG_LEGACY} 已废弃：按历史语义视为 data.{MASK_FLAG_TRAIN}=true "
+                f"且 data.{MASK_FLAG_EVAL}=true；新配置请改用这两个键",
+                FutureWarning,
+                stacklevel=2,
+            )
+            return True, True
+        return False, False
+
+    # 情况二：新旧键混写。新键说了算，旧键被忽略——oracle 若要两处都开必须显式写
+    if MASK_FLAG_LEGACY in cfg_data:
+        warnings.warn(
+            f"data.{MASK_FLAG_LEGACY} 已废弃并被忽略，只读 data.{MASK_FLAG_TRAIN} / "
+            f"data.{MASK_FLAG_EVAL}",
+            FutureWarning,
+            stacklevel=2,
+        )
+
+    return (
+        bool(cfg_data.get(MASK_FLAG_TRAIN, False)),
+        bool(cfg_data.get(MASK_FLAG_EVAL, False)),
+    )
+
+
+def resolve_use_mask(cfg_data: dict, phase: str = "train") -> bool:
+    """按阶段取 mask 开关，供建 loader 的代码调用。
+
+    Args:
+        cfg_data: 完整配置的 ``data`` 块。
+        phase: ``"train"`` 取 ``data.train_mask``，``"eval"`` 取 ``data.eval_mask``。
+
+    Returns:
+        该阶段是否读器官 mask。
+
+    Raises:
+        ValueError: ``phase`` 不是上面两个取值时抛出（写错了键会默默变成「不读 mask」，
+            必须响亮失败）。
+
+    Note:
+        这里**不做** ``train_mask or eval_mask``：评估入口只认 ``eval_mask``，否则
+        ``train_mask: true`` 的 checkpoint 在评估时又会被 OR 回 true，问题原地复现。
+        需要「本次 run 是否用到 mask 基础设施」的判定（``mask_values`` 校验、模型通道数）
+        请用 :func:`resolve_mask_flags` 自己取 OR。
+    """
+    train_mask, eval_mask = resolve_mask_flags(cfg_data)
+    if phase == "train":
+        return train_mask
+    if phase == "eval":
+        return eval_mask
+    raise ValueError(f"phase 只能是 'train' 或 'eval'，实际得到: {phase!r}")
+
 
 def create_dataframe_annot_16(config: dict) -> pd.DataFrame:
     """
@@ -108,6 +205,7 @@ def create_dataloader(
     dataframe,
     config: dict,
     train=True,
+    use_mask: bool | None = None,
 ):
     """按配置构建 USC-annot-16 的 DataLoader。
 
@@ -116,6 +214,10 @@ def create_dataloader(
         config: 完整配置；窗长、采样率、fps 取自 ``data``，batch_size / num_workers /
             data_augment / drop_last 取自 ``train``，图像尺寸取自 ``model.image_encoder``。
         train: True 构建训练集（打乱 + 应用 data_augment），False 构建验证/测试集。
+        use_mask: 显式覆盖本 loader 是否读器官 mask；``None`` 时按 ``train`` 取
+            ``data.train_mask``（True）或 ``data.eval_mask``（False）。训练脚本若要
+            让验证集也带 GT mask（例如算分割 Dice），必须显式传 ``data.train_mask``，
+            因为验证 loader 的 ``train=False`` 会默认跟 ``eval_mask`` 走。
 
     Returns:
         ``torch.utils.data.DataLoader``，逐 batch 产出 ``image`` / ``audio`` / ``labels``。
@@ -123,6 +225,8 @@ def create_dataloader(
     Note:
         ``train.data_augment`` 同时兼容旧的布尔写法（True 等价于开 RandomAffine 加时间平移）
         与新的字典写法；``drop_last`` 仅在 train 上生效，供需要 batch 内负样本的对比学习使用。
+        是否读 mask 由 :func:`resolve_use_mask` 决定（旧键 ``data.use_mask`` 走兼容分支），
+        开关只看阶段、不看两者的 OR——详见该函数的 Note。
     """
     cfg_data = config["data"]
     cfg_img = config["model"]["image_encoder"]
@@ -136,6 +240,12 @@ def create_dataloader(
     fps = cfg_data.get("fps", 15)
     window_frames = _get_window_frames(cfg_data)
     aug_raw = cfg_train.get("data_augment", False)
+
+    # mask 输入：默认按阶段解析（train → data.train_mask，val/test → data.eval_mask）；
+    # 显式传入时优先，只有「验证集也要 GT mask」的训练脚本会用到
+    if use_mask is None:
+        use_mask = resolve_use_mask(cfg_data, "train" if train else "eval")
+    use_mask = bool(use_mask)
 
     # Normalize data_augment: accept bool (backward compat) or dict (new format)
     if isinstance(aug_raw, bool):
@@ -161,8 +271,8 @@ def create_dataloader(
         cache_audio=True,
         train=train,
         data_augment=aug_cfg,
-        # mask 输入（oracle 实验）：默认关闭，关闭时数据集行为与旧版逐字节一致
-        use_mask=bool(cfg_data.get("use_mask", False)),
+        # mask 输入（oracle / img_organ）：默认关闭，关闭时数据集行为与旧版逐字节一致
+        use_mask=use_mask,
         mask_values=cfg_data.get("mask_values"),
         )
     
@@ -247,6 +357,8 @@ def create_timit_dataloader(dataframe, config: dict) -> DataLoader:
     Note:
         音频缓存按句做 LRU（``data.timit_audio_cache_size``，默认 8 句）：TIMIT 全量 wav
         解码后约 1GB，永久缓存会在每个 worker 里各占一份。
+        是否读 mask 固定按评估阶段解析（``data.eval_mask``）：TIMIT 只出现在评估链路，
+        因此不需要覆盖参数；oracle 流水线的历史 ckpt 靠 ``data.use_mask`` 兼容成 true。
     """
     cfg_data = config["data"]
     cfg_img = config["model"]["image_encoder"]
@@ -261,9 +373,10 @@ def create_timit_dataloader(dataframe, config: dict) -> DataLoader:
         label_columns=None,
         cache_audio=True,
         audio_cache_size=cfg_data.get("timit_audio_cache_size", 8),
-        # 评估时从 ckpt 内嵌 config 取这两个键，因此 run_inference 不需要为 mask 单独选 loader；
-        # 开启时 _audit_mask_coverage 会在构造期拦截缺 mask 的被试
-        use_mask=bool(cfg_data.get("use_mask", False)),
+        # 评估时从 ckpt 内嵌 config 按评估阶段解析（data.eval_mask，旧键走兼容分支），
+        # 因此 run_inference 不需要为 mask 单独选 loader；开启时 _audit_mask_coverage
+        # 会在构造期拦截缺 mask 的被试
+        use_mask=resolve_use_mask(cfg_data, "eval"),
         mask_values=cfg_data.get("mask_values"),
     )
 

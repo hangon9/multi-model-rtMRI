@@ -27,8 +27,13 @@ class USCAnnot16Dataset(Dataset):
     （``[3+4, H, W]``），供 ``img_mask_oracle`` 这条 oracle 上界流水线使用。mask 逻辑
     与数据源无关，因此 USC-TIMIT 子类只需覆盖四个命名规则类属性即可复用。
 
+    音频通道不受 mask 开关影响：两种情况都解码真实波形，以便后续图像+音频+mask
+    三模态同时训练时复用同一条数据路径。
+
     Attributes:
-        use_mask: 是否启用 mask 输入；False 时本类的行为与旧版逐字节一致。
+        use_mask: 是否启用 mask 输入；False 时本类的行为与旧版逐字节一致。由
+            ``data/splits.py`` 按阶段解析 ``data.train_mask`` / ``data.eval_mask`` 后
+            传入，本类不读配置。
         mask_values: ``use_mask=True`` 时的 4 个器官灰度值，顺序即 one-hot 通道顺序。
     """
 
@@ -555,25 +560,37 @@ class USCAnnot16Dataset(Dataset):
         return len(self.df)
 
     def __getitem__(self, idx):
+        """取一帧样本：图像窗口 + 音频窗口 + 四头标签，``use_mask=True`` 时图像带 mask 通道。
+
+        Args:
+            idx: DataFrame 行号，取值 ``[0, len(self.df))``；行内提供 image_path /
+                audio_path / frame_idx 与 18 个标签列。
+
+        Returns:
+            字典，键 ``image``/``audio``/``manner``/``place``/``voicing``/``vowel_backness``。
+            ``image`` 在 ``use_mask=False`` 时为 ``[C,H,W]``（单帧）或 ``[T,C,H,W]``，
+            ``use_mask=True`` 时 C = 3 + 4（后 4 通道是器官 one-hot）；place / voicing
+            在 silence/vowel 帧上是 ``-100``（CE 忽略值）。
+
+        Note:
+            音频始终真实解码并做 VTLP / pitch_shift / 时间平移，mask 模式也不例外：
+            以后要做图像+音频+mask 三模态同时训练时，三者来自同一帧、走同一条数据路径，
+            不能因为“本流水线用不到音频”就返回零张量。
+        """
         row = self.df.iloc[idx]
 
         image_path = row["image_path"]
         audio_path = row["audio_path"]
         frame_idx = int(row["frame_idx"])
-        if self.use_mask:
-            # oracle 流水线只用图像 + mask：不解音频、不做音频增强，省掉每帧 wav 解码
-            # 的 I/O；张量形状保持 [1]，保证 batch 键名不变（后续无人读它）
-            audio_segment = torch.zeros(1)
-        else:
-            audio_segment = self._load_audio_segment(audio_path, frame_idx)
 
-            # ── Audio augmentations (VTLP → pitch_shift) ──
-            audio_segment = self._apply_vtlp(audio_segment)
-            audio_segment = self._apply_pitch_shift(audio_segment)
+        # ── 音频：解码 + 两条增强（VTLP → pitch_shift），与 mask 开关无关 ──
+        audio_segment = self._load_audio_segment(audio_path, frame_idx)
+        audio_segment = self._apply_vtlp(audio_segment)
+        audio_segment = self._apply_pitch_shift(audio_segment)
 
         # ── Random time shift augmentation (image + audio) ──
-        # mask 模式下音频是零张量，roll 不会产生任何实际影响，但中心帧会同步平移，
-        # 由 _load_image_mask_window 用同一个 center_idx 读图和 mask
+        # 平移后的 ``center_idx`` 同时决定音频 roll 量与图像/mask 窗口中心，保证三者对齐；
+        # mask 模式下由 _load_image_mask_window 用同一个 center_idx 读图和 mask
         center_idx, audio_segment = self._apply_random_shift(row, audio_segment)
 
         image = self._load_image_window(row, center_idx)

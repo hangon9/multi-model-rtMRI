@@ -201,7 +201,8 @@ class ImageMaskMultiheadClassifier(nn.Module):
         if channels != expected:
             raise ValueError(
                 f"输入通道数 {channels} 与 3+mask_channels={expected} 不一致；"
-                "请检查 data.use_mask / data.mask_values 与 model.image_encoder.mask_channels"
+                "请检查 data.train_mask / data.eval_mask / data.mask_values "
+                "与 model.image_encoder.mask_channels"
             )
 
         # 按通道切成灰度图与 mask：前面的 3 通道恒为图像，与 baseline 的输入逐元素相同

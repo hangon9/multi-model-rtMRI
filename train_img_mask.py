@@ -25,7 +25,7 @@ import yaml
 import torch
 from torch.optim import AdamW
 
-from data.splits import make_train_test_split, create_dataloader
+from data.splits import make_train_test_split, create_dataloader, resolve_mask_flags
 from src.models.img_mask_model import ImageMaskMultiheadClassifier
 from utils.logger import TrainingLogger
 from utils.model_params import log_model_params
@@ -209,10 +209,15 @@ def main():
             "请留空（多任务）或改用 manner/place/voicing。"
         )
 
-    # 本脚本只服务 oracle 实验：配置里没开 use_mask 就是配错了，早失败胜过训完才发现
-    if not data_cfg.get("use_mask", False):
+    # 本脚本只服务 oracle 实验（训练与推理都把真值 mask 当模型输入）：两个开关都得打开，
+    # 配错了早失败胜过训完才发现。历史配置只写 data.use_mask=true 时 resolve_mask_flags
+    # 会按旧语义兼容成 (True, True)
+    train_mask, eval_mask = resolve_mask_flags(data_cfg)
+    if not (train_mask and eval_mask):
         raise ValueError(
-            "train_img_mask.py 要求 data.use_mask=true；"
+            "train_img_mask.py 要求 data.train_mask=true 且 data.eval_mask=true"
+            "（oracle 在推理期也把真值 mask 当输入）；"
+            f"当前 train_mask={train_mask} / eval_mask={eval_mask}。"
             "想跑纯图像基线请用 train_img_baseline.py"
         )
     mask_values = data_cfg.get("mask_values")

@@ -16,7 +16,13 @@ from src.models.img_mask_model import ImageMaskMultiheadClassifier
 from src.models.img_only_model import ImageMultiheadClassifier
 from src.models.multiscale import resolve_ms_config
 from src.models.multimodal_fusion import AudioVisionFusionModel
-from data.splits import make_train_test_split, create_dataloader, create_timit_dataloader, make_timit_test_set
+from data.splits import (
+    make_train_test_split,
+    create_dataloader,
+    create_timit_dataloader,
+    make_timit_test_set,
+    resolve_use_mask,
+)
 
 
 NUM_CLASSES: dict[str, int] = {
@@ -500,6 +506,20 @@ def _load_state(model: nn.Module, state_dict: dict, model_family: str) -> None:
     model.load_state_dict(matched, strict=True)
 
 
+def _require_eval_mask(config: dict, model_family: str, checkpoint_path) -> None:
+    """校核 ``image_mask`` 族在评估期真的会拿到 mask 通道."""
+    if model_family != "image_mask":
+        return
+
+    # 历史 checkpoint 只有 data.use_mask，resolve_use_mask 会按旧语义兼容成 true
+    if not resolve_use_mask(config["data"], "eval"):
+        raise ValueError(
+            f"{checkpoint_path} 属于 image_mask（oracle）族，模型输入需要器官 mask 通道，"
+            "但 ckpt 配置里的 data.eval_mask 为 false（dataloader 只会给 3 通道）。"
+            "请把 data.eval_mask 置为 true 后重新评估。"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Logit extraction
 # ---------------------------------------------------------------------------
@@ -719,6 +739,9 @@ def run_inference(
     keys dropped, missing keys still fatal) — see :func:`_load_state`.
     ``mode == "timit"`` 走 ``create_timit_dataloader``（TIMIT 的取邻帧规则与 USC-16
     不同，交给 ``create_dataloader`` 会把多帧窗口退化成重复中心帧）。
+    ``image_mask`` 族要求 ckpt 内嵌 config 的 ``data.eval_mask`` 为 ``true``（历史 ckpt
+    的 ``data.use_mask`` 也兼容），否则在建模后、建 dataloader 前就抛 ``ValueError``
+    ——见 :func:`_require_eval_mask`；其它族按 ``data.eval_mask`` 自然决定要不要 mask 通道。
     """
     checkpoint_path = Path(checkpoint_path)
     device_obj = torch.device(
@@ -742,6 +765,9 @@ def run_inference(
     model = _build_model(config, classification_task, device_obj, model_family)
     _load_state(model, ckpt["model_state_dict"], model_family)
     model.eval()
+
+    # mask 族：模型把 mask 当输入，评估数据必须先确认带 mask（早于建 dataloader 报错）
+    _require_eval_mask(config, model_family, checkpoint_path)
 
     # mask 族：载入权重之后再设诊断开关（只影响 forward，不改变参数）
     if model_family == "image_mask":
