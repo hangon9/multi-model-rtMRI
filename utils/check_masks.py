@@ -13,8 +13,8 @@
 - 退出码：有缺失时非零（便于 HPC 提交脚本里串联检查），全部存在时 0。
 
 用法：
-    python utils/check_masks.py --dataset annot16 --csv data/USC-annot-16/DataFrame-annot-16.csv
-    python utils/check_masks.py --dataset timit --root data/USC-TIMIT [--subjects f1 m1]
+    python utils/check_masks.py --dataset annot16 --csv /home/woody/iwi5/iwi5377h/rtmri/data/USC-annot-16/DataFrame-annot-16.csv --root /home/woody/iwi5/iwi5377h/rtmri/data/USC-annot-16
+    python utils/check_masks.py --dataset timit --root /home/woody/iwi5/iwi5377h/rtmri/data/USC-TIMIT --subjects f1
 """
 
 from __future__ import annotations

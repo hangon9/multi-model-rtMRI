@@ -32,6 +32,7 @@ from src.eval.f1 import (
     new_f1_buffers,
 )
 from src.models.img_only_model import ImageMultiheadClassifier
+from src.models.multiscale import resolve_ms_config
 from src.losses.loss_factory import BuildLoss
 from utils.logger import TrainingLogger
 from utils.model_params import log_model_params
@@ -260,11 +261,11 @@ def _is_no_decay_param(name: str) -> bool:
 
 
 def build_optimizer(model, config, logger=None):
-    """按参数前缀分组构建 AdamW，图像编码器/图像时间编码/分类头使用独立学习率。
+    """按参数前缀分组构建 AdamW，图像编码器/多尺度旁路/图像时间编码/分类头使用独立学习率。
 
-    配置键统一为 lr_image_encoder、lr_image_temporal、lr_classifier、
-    weight_decay；参数按模块前缀 image_encoder./temporal./classifier. 分组，
-    每个组再按是否权重衰减拆分为 decay/no_decay 两个子组。
+    配置键统一为 lr_image_encoder、lr_image_multiscale、lr_image_temporal、
+    lr_classifier、weight_decay；参数按模块前缀 image_encoder. / multiscale. /
+    temporal. / classifier. 分组，每个组再按是否权重衰减拆分为 decay/no_decay 两个子组。
 
     Args:
         model: 待优化的 ImageMultiheadClassifier。
@@ -273,16 +274,26 @@ def build_optimizer(model, config, logger=None):
 
     Returns:
         配置好的 AdamW 优化器。
+
+    Raises:
+        ValueError: 模型没有任何可训练参数时抛出。
+
+    Note:
+        多尺度旁路单独成组（而不是并进 image_encoder）是因为它的投影层零初始化，需要用
+        「分类头量级」的学习率从零长起来；跟着 ViT 的 1e-5 会几乎不动。
+        ``train.lr_image_multiscale`` 缺省等于 ``lr_classifier``。
     """
     train_cfg = config.get("train", {})
     encoder_lr = float(train_cfg.get("lr_image_encoder", 1e-4))
     temporal_lr = float(train_cfg.get("lr_image_temporal", 1e-4))
     classifier_lr = float(train_cfg.get("lr_classifier", 1e-4))
+    # 多尺度模块的投影是零初始化的，需要从「分类头量级」的学习率开始学；未配置时对齐分类头
+    multiscale_lr = float(train_cfg.get("lr_image_multiscale", classifier_lr))
     weight_decay = float(train_cfg.get("weight_decay", 0.0))
 
     buckets = {
         f"{group}_{decay}": []
-        for group in ("image_encoder", "image_temporal", "classifier")
+        for group in ("image_encoder", "image_multiscale", "image_temporal", "classifier")
         for decay in ("decay", "no_decay")
     }
 
@@ -293,6 +304,8 @@ def build_optimizer(model, config, logger=None):
         is_no_decay = _is_no_decay_param(name)
         if name.startswith("image_encoder."):
             group = "image_encoder"
+        elif name.startswith("multiscale."):
+            group = "image_multiscale"
         elif name.startswith("temporal."):
             group = "image_temporal"
         elif name.startswith("classifier."):
@@ -306,6 +319,8 @@ def build_optimizer(model, config, logger=None):
     group_specs = [
         ("image_encoder_decay", encoder_lr, weight_decay),
         ("image_encoder_no_decay", encoder_lr, 0.0),
+        ("image_multiscale_decay", multiscale_lr, weight_decay),
+        ("image_multiscale_no_decay", multiscale_lr, 0.0),
         ("image_temporal_decay", temporal_lr, weight_decay),
         ("image_temporal_no_decay", temporal_lr, 0.0),
         ("classifier_decay", classifier_lr, weight_decay),
@@ -363,11 +378,19 @@ def resolve_model_params(config, classification_task: str) -> dict:
         freeze_layers 统一转 int，兼容 YAML 里写成字符串（如 "4"）的情况。
         configs/img_baseline_config.yaml 没有 image_temporal 节，此时 temporal_type
         取 "none"，即单帧基线行为。
+
+        多尺度相关的三个键来自 model.image_encoder.multi_scale（enabled / layers /
+        fusion_dim），由 ``multiscale.resolve_ms_config`` 统一解析，与推理侧
+        ``src.eval.inference._image_model_kwargs`` 共用同一入口；只有 enabled 为真时才校验层号，
+        ``ms_layers`` 写回的是**解析后的实际层号**（None → 默认值）。
     """
     model_cfg = config.get("model", {})
     img_cfg = model_cfg.get("image_encoder", {})
     temporal_cfg = model_cfg.get("image_temporal", {})
     clf_cfg = model_cfg.get("classifier", {})
+    ms_cfg = img_cfg.get("multi_scale") or {}
+
+    model_name = img_cfg.get("model_name", "vit")
 
     # 图像编码器的结构参数来自 model.image_encoder，分类头隐层来自 model.classifier，
     # 时序模块来自 model.image_temporal；三者的默认值与 ImageMultiheadClassifier 一致
@@ -382,13 +405,15 @@ def resolve_model_params(config, classification_task: str) -> dict:
         "num_heads": img_cfg.get("num_heads", 12),
         "dropout": img_cfg.get("dropout", 0.1),
         "classification_task": classification_task,
-        "model_name": img_cfg.get("model_name", "vit"),
+        "model_name": model_name,
         "pretrained": img_cfg.get("pretrained", True),
         "freeze_layers": int(img_cfg.get("freeze_layers", 0)),
         "temporal_type": temporal_cfg.get("temporal_type", "none"),
         "conformer_layers": temporal_cfg.get("conformer_layers", 2),
         "conformer_heads": temporal_cfg.get("conformer_heads", 8),
         "conv_kernel_size": temporal_cfg.get("conv_kernel_size", 5),
+        # 多尺度旁路：关闭时 ms_layers 为 None，模型不创建任何新参数，旧 checkpoint 照常加载
+        **resolve_ms_config(ms_cfg, model_name),
     }
 
 
@@ -662,6 +687,16 @@ def main():
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
     logger.info(f"Image encoder: {model_params['model_name']}, freeze_layers: {model_params['freeze_layers']}")
+    # 多尺度旁路只影响图像编码器的输出组合方式，这里把解析后的实际层号一并落日志
+    if model_params["multi_scale"]:
+        logger.info(
+            f"Multi-scale fusion: 开启，层={list(model_params['ms_layers'])} "
+            f"fusion_dim={model_params['ms_fusion_dim']} "
+            f"（optimizer 组 image_multiscale 的学习率取自 train.lr_image_multiscale，"
+            f"缺省等于 lr_classifier）"
+        )
+    else:
+        logger.info("Multi-scale fusion: 关闭（参数键名与旧 checkpoint 保持一致）")
     logger.info(f"Temporal encoder: {model_params['temporal_type']}")
     logger.info(f"Classification task: {classification_task or 'multi-task'}")
     logger.info("Checkpoint select metric: val F1 mean（四头 macro-F1 的未加权平均）")

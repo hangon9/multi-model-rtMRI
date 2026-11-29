@@ -14,6 +14,7 @@ from src.models.contrastive_model import AudioVisionContrastiveModel
 from src.models.audio_only_model import AudioMultiHeadClassifier
 from src.models.img_mask_model import ImageMaskMultiheadClassifier
 from src.models.img_only_model import ImageMultiheadClassifier
+from src.models.multiscale import resolve_ms_config
 from src.models.multimodal_fusion import AudioVisionFusionModel
 from data.splits import make_train_test_split, create_dataloader, create_timit_dataloader, make_timit_test_set
 
@@ -356,11 +357,20 @@ def _image_model_kwargs(
     Note:
         图像 baseline 与 mask oracle 的差别只在后者多一个 `mask_channels`，其余超参必须逐项相同，
         否则两边指标不可比；共用本函数是让这一点写不进两个地方的唯一办法。
+
+        多尺度相关三个键（`multi_scale` / `ms_layers` / `ms_fusion_dim`）由
+        `multiscale.resolve_ms_config` 解析，与 `train_img_baseline.resolve_model_params`
+        共用同一入口：开启时 `ms_layers` 是解析后的实际层号（`None` → 该系列默认值），
+        因此重建出的模型与训练时同构，严格加载不会缺 `multiscale.*`。
+        `ImageMaskMultiheadClassifier` 用 `**_` 吸收这三个键，mask 流水线不受影响。
     """
     model_cfg = config.get("model", {})
     img_cfg = model_cfg.get("image_encoder", {})
     clf_cfg = model_cfg.get("classifier", {})
     temporal_cfg = model_cfg.get("image_temporal", {})
+    ms_cfg = img_cfg.get("multi_scale") or {}
+
+    model_name = img_cfg.get("model_name", "vit")
 
     return {
         "num_classes": NUM_CLASSES[classification_task],
@@ -373,13 +383,15 @@ def _image_model_kwargs(
         "num_heads": img_cfg.get("num_heads", 12),
         "dropout": img_cfg.get("dropout", 0.1),
         "classification_task": classification_task,
-        "model_name": img_cfg.get("model_name", "vit"),
+        "model_name": model_name,
         "pretrained": img_cfg.get("pretrained", True),
         "freeze_layers": int(img_cfg.get("freeze_layers", 0)),
         "temporal_type": temporal_cfg.get("temporal_type", "none"),
         "conformer_layers": temporal_cfg.get("conformer_layers", 2),
         "conformer_heads": temporal_cfg.get("conformer_heads", 8),
         "conv_kernel_size": temporal_cfg.get("conv_kernel_size", 5),
+        # 多尺度旁路：与训练侧共用同一个解析入口，保证两边建出同构模型
+        **resolve_ms_config(ms_cfg, model_name),
     }
 
 
