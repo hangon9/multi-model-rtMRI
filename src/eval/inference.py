@@ -14,6 +14,7 @@ from src.models.contrastive_model import AudioVisionContrastiveModel
 from src.models.audio_only_model import AudioMultiHeadClassifier
 from src.models.img_mask_model import ImageMaskMultiheadClassifier
 from src.models.img_only_model import ImageMultiheadClassifier
+from src.models.img_organ_model import DEFAULT_ORGAN_EPS, NUM_ORGANS, ImageOrganMultiheadClassifier
 from src.models.multiscale import resolve_ms_config
 from src.models.multimodal_fusion import AudioVisionFusionModel
 from data.splits import (
@@ -50,6 +51,8 @@ _EXPERIMENT_TO_FAMILY: dict[str, str] = {
     "img_ViT":                            "image",
     # oracle 上界实验：结构与 image 同构但多一路 mask 输入，必须单独建模型
     "img_mask_oracle_ResNet50":           "image_mask",
+    # 训练期用 mask 做分割监督、推理只用图像（可部署）：器官 masked pooling
+    "img_organ_ResNet50":                 "image_organ",
     "multimodal_fusion_concat":           "multimodal_fusion",
     "multimodal_fusion_gated":            "multimodal_fusion",
     "multimodal_fusion_cross_attn":       "multimodal_fusion",
@@ -67,6 +70,8 @@ MODEL_FAMILY_ALIASES: dict[str, str] = {
     "contrast": "contrastive",
     # 图像 + 真值 mask 的 oracle 上界；`evaluate --model` 的 choices 由本字典派生
     "image_mask": "image_mask",
+    # 训练期 mask 做分割监督、推理只用图像（器官 masked pooling）
+    "image_organ": "image_organ",
 }
 
 # 内部标签集合：``resolve_model_family_override`` 用它保证幂等（内部标签原样返回），
@@ -167,7 +172,7 @@ def _resolve_model_family(
 ) -> str:
     """
     Return the model-family tag ("contrastive" | "audio" | "image" |
-    "multimodal_fusion") for a checkpoint.
+    "image_mask" | "image_organ" | "multimodal_fusion") for a checkpoint.
 
     Resolution order
     ────────────────
@@ -221,8 +226,11 @@ def _resolve_model_family(
             return family
         # Soft match for partial names (e.g. "wav_baseline" → audio)
         lname = experiment_name.lower()
-        # mask 必须先判：下面的 ("img", "resnet", ...) 会把含 img 的实验名判成 image，
-        # 那样新 ckpt 会被当普通 image 模型建出来，直到 load_state_dict 才报错
+        # organ / mask 必须先判且 organ 优先：下面的 ("img", "resnet", ...) 会把含 img 的实验名
+        # 判成 image，那样新 ckpt 会被当普通 image 模型建出来，直到 load_state_dict 才报错。
+        # organ 比 mask 更具体：名字里两者都出现（如 img_organ_maskpool）时应当归 organ 族
+        if "organ" in lname:
+            return "image_organ"
         if "mask" in lname:
             return "image_mask"
         if any(k in lname for k in ("img", "resnet", "vit", "distill", "kd")):
@@ -434,6 +442,43 @@ def _build_image_mask_model(
     return ImageMaskMultiheadClassifier(**kwargs).to(device)
 
 
+def _build_image_organ_model(
+    config: dict[str, Any],
+    classification_task: str,
+    device: torch.device,
+) -> ImageOrganMultiheadClassifier:
+    """构建 img_organ（图像 + 预测软 mask）流水线的推理副本。
+
+    Args:
+        config: checkpoint 内嵌配置；除图像族的键外还读 ``model.organ.*``（``organ_pooling`` /
+            ``detach_maps`` / ``eps`` / ``names``）。器官数固定为 4（``NUM_ORGANS``，与
+            ``data.mask_values`` 的长度一致；训练侧启动时已校验过）。
+        classification_task: ``""`` 表示四头多任务，否则为单任务名。
+        device: 建好模型随手 ``.to(device)``。
+
+    Returns:
+        已移到目标设备的 :class:`ImageOrganMultiheadClassifier`；参数未载入，由
+        :func:`_load_state` 严格加载。
+
+    Note:
+        多尺度三个键由 :func:`_image_model_kwargs` 与训练侧共用同一解析入口，所以这里只补
+        ``organ.*``。器官名字符串从 config 原样拼过来：它不参与参数形状，但缺失时模型的
+        校验（名字数必须等于器官数）会让严格加载前就报错。
+    """
+    kwargs = _image_model_kwargs(config, classification_task)
+    organ_cfg = (config.get("model") or {}).get("organ") or {}
+    kwargs.update(
+        {
+            "organ_pooling": bool(organ_cfg.get("organ_pooling", True)),
+            "detach_maps": bool(organ_cfg.get("detach_maps", False)),
+            "organ_eps": float(organ_cfg.get("eps", DEFAULT_ORGAN_EPS)),
+            "num_organs": NUM_ORGANS,
+            "organ_names": organ_cfg.get("names") or None,
+        }
+    )
+    return ImageOrganMultiheadClassifier(**kwargs).to(device)
+
+
 def _build_multimodal_model(
     config: dict[str, Any],
     classification_task: str,
@@ -461,6 +506,8 @@ def _build_model(
         return _build_image_model(config, classification_task, device)
     if model_family == "image_mask":
         return _build_image_mask_model(config, classification_task, device)
+    if model_family == "image_organ":
+        return _build_image_organ_model(config, classification_task, device)
     if model_family == "multimodal_fusion":
         return _build_multimodal_model(config, classification_task, device)
     raise ValueError(f"Unknown model_family: {model_family!r}")
@@ -596,9 +643,11 @@ def _forward(
             attn_mask = attn_mask.to(device)
         return model(audio=audio, attention_mask=attn_mask)
 
-    if model_family in ("image", "image_mask"):
+    if model_family in ("image", "image_mask", "image_organ"):
         # image_mask 族的 mask 已经在 image 张量里（数据层拼好的 [B,T,3+4,H,W]），
         # 因此与 image 族同一路调用；不能只传 3 通道灰度图，模型会因通道数不符而报错
+        # image_organ 族反过来：训练期可能给 7 通道，模型内部只取前 3 通道，评估期
+        # eval_mask=false 时给 3 通道，两种情况输出相同
         image = batch["image"].to(device)
         return model(image=image)
 
@@ -723,6 +772,7 @@ def run_inference(
     • "audio"        → AudioMultiHeadClassifier      (audio branch)
     • "image"        → ImageMultiheadClassifier      (image branch)
     • "image_mask"   → ImageMaskMultiheadClassifier  (image + 真值 mask，oracle)
+    • "image_organ"  → ImageOrganMultiheadClassifier (image + 预测软 mask，可部署)
     • "multimodal_fusion" → AudioVisionFusionModel   (image + audio)
 
     Returns

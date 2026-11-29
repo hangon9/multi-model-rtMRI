@@ -395,6 +395,8 @@ _HINT_TO_PLOT_FAMILY = {
     "image": "image",
     # mask oracle 与 image 共用一套 loss 曲线（多出来的 mask 输入不产生新的 loss 分项）
     "image_mask": "image",
+    # img_organ 也算 image：分割损失只写进 metrics.jsonl，首版不画 seg 面板
+    "image_organ": "image",
     "audio": "audio",
     "multimodal_fusion": "fusion",
     "contrastive": "contrast",

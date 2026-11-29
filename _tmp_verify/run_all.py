@@ -39,9 +39,11 @@ TEST_SCRIPTS = (
     "test_timit_prepare.py",
     "test_timit_loader.py",
     "test_eval_timit_smoke.py",
-    # img_mask_oracle：mask 数据层 / 模型 / 评估接入（假数据，CPU）
+    # mask 开关（train_mask / eval_mask）与 img_mask_oracle 的模型 / 评估接入（假数据，CPU）
     "test_mask_flags.py",
     "test_img_mask.py",
+    # img_organ：预测软 mask + 器官 masked pooling（假数据，CPU）
+    "test_img_organ.py",
 )
 
 
