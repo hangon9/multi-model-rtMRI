@@ -46,12 +46,14 @@ from src.models.multiscale import MultiScaleFusion, resolve_ms_layers
 
 #: 器官数，必须等于 ``data.mask_values`` 的长度（4 个器官 one-hot）
 NUM_ORGANS = 4
-#: 分割类别数：0 = 背景，1..4 = 器官
+#: 分割类别数：0 = 背景，1..4 = 器官（顺序同 ``data.mask_values``，默认灰度 1..4 =
+#: tongue / velum / upper_lips / lower_lips，见 :data:`DEFAULT_ORGAN_NAMES`）
 SEG_CLASSES = NUM_ORGANS + 1
 #: masked pooling 分母的稳定项：某器官在窗口内完全缺失（Σp_k≈0）时把 f_k 压向 0 而非 NaN
 DEFAULT_ORGAN_EPS = 1e-3
-#: 器官默认名字，只用于日志与图注（真实语义顺序以 ``data.mask_values`` 为准）
-DEFAULT_ORGAN_NAMES = ("organ1", "organ2", "organ3", "organ4")
+#: 器官默认名字，与 ``data.mask_values`` 的**顺序**一一对应（灰度 1→tongue、2→velum、
+#: 3→upper_lips、4→lower_lips）。名字只影响日志与图例，不参与参数形状。
+DEFAULT_ORGAN_NAMES = ("tongue", "velum", "upper_lips", "lower_lips")
 
 
 def _group_count(dim: int) -> int:

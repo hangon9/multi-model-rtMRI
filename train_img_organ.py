@@ -31,6 +31,7 @@ from tqdm import tqdm
 from data.splits import create_dataloader, make_train_test_split, resolve_mask_flags
 from src.models.img_organ_model import (
     DEFAULT_ORGAN_EPS,
+    DEFAULT_ORGAN_NAMES,
     NUM_ORGANS,
     SEG_CLASSES,
     ImageOrganMultiheadClassifier,
@@ -100,7 +101,8 @@ def resolve_organ_model_params(config, classification_task: str) -> dict:
 
     Returns:
         dict，键名与 :class:`ImageOrganMultiheadClassifier.__init__` 的形参名一致；日志里
-        记录的取值就是构造函数真正收到的取值。
+        记录的取值就是构造函数真正收到的取值。``organ_names`` 在配置里没写 ``model.organ.names``
+        时显式回退到 :data:`DEFAULT_ORGAN_NAMES`（tongue / velum / upper_lips / lower_lips）。
 
     Raises:
         ValueError: ``multi_scale.enabled`` 不为真（没有融合图可用），或 ``data.mask_values``
@@ -131,7 +133,8 @@ def resolve_organ_model_params(config, classification_task: str) -> dict:
             "detach_maps": bool(organ_cfg.get("detach_maps", False)),
             "organ_eps": float(organ_cfg.get("eps", DEFAULT_ORGAN_EPS)),
             "num_organs": NUM_ORGANS,
-            "organ_names": organ_cfg.get("names") or None,
+            # 名字只用于日志 / 图例：显式回退到默认名字，避免日志里出现 ``list(None)``
+            "organ_names": list(organ_cfg.get("names") or DEFAULT_ORGAN_NAMES),
         }
     )
     return params
@@ -532,13 +535,18 @@ def evaluate_segmentation(
         max_batches: 最多看多少个 batch；``<= 0`` 表示全量（长验证集上会明显变慢）。
 
     Returns:
-        ``{"seg_dice_o{k}": float, "seg_dice_mean": float, "seg_batches": int}``；
-        某器官在抽样 batch 里没出现时该键为 NaN（不是 0——0 会被误读成「分割全错」）。
+        ``{"seg_dice_hard": float, "seg_dice_o{k}": float, "seg_batches": int}``：
+        ``seg_dice_hard`` 是逐器官硬 Dice 的均值（出现过的器官才参与），``seg_dice_o{k}`` 是单个
+        器官的硬 Dice；某器官在抽样 batch 里没出现时该键为 NaN（不是 0——0 会被误读成「分割
+        全错」）。
 
     Note:
         这是**监控**指标，不参与选模：选模仍是验证集四头 macro-F1 的未加权平均（与其它
         流水线统一）。验证集带 GT mask 的前提是 ``data.train_mask: true`` 且验证 loader 显式
         传了 ``use_mask``（见 ``main``）。
+
+        训练期日志里的 ``seg_dice``（无后缀）是**软** Dice，只用来看损失趋势；这里的是
+        ``argmax`` 后的**硬** Dice，两者不可混着比（名字也不同，以免读图时误判）。
     """
     model.eval()
     per_organ_sum = {organ: 0.0 for organ in range(1, NUM_ORGANS + 1)}
@@ -578,7 +586,7 @@ def evaluate_segmentation(
         result[f"seg_dice_o{organ}"] = value
         if seen:
             present.append(value)
-    result["seg_dice_mean"] = float(np.mean(present)) if present else float("nan")
+    result["seg_dice_hard"] = float(np.mean(present)) if present else float("nan")
     return result
 
 
@@ -840,7 +848,7 @@ def main():
                     f"(manner={f1.get('manner', 0.0):.4f} place={f1.get('place', 0.0):.4f} "
                     f"voicing={f1.get('voicing', 0.0):.4f} "
                     f"vowel_backness={f1.get('vowel_backness', 0.0):.4f})"
-                    f" | val dice={val_seg['seg_dice_mean']:.3f} "
+                    f" | val dice={val_seg['seg_dice_hard']:.3f} "
                     f"({val_seg['seg_batches']} batches)"
                 )
 

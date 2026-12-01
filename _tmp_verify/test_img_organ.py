@@ -42,6 +42,7 @@ from src.eval.inference import (  # noqa: E402
 )
 from src.models.img_only_model import ImageMultiheadClassifier  # noqa: E402
 from src.models.img_organ_model import (  # noqa: E402
+    DEFAULT_ORGAN_NAMES,
     NUM_ORGANS,
     SEG_CLASSES,
     ImageOrganMultiheadClassifier,
@@ -517,7 +518,8 @@ def _make_config(root: Path) -> dict:
                 "organ_pooling": True,
                 "detach_maps": False,
                 "eps": 1.0e-3,
-                "names": ["organ1", "organ2", "organ3", "organ4"],
+                # 真实标注：灰度 1..4 依次对应 tongue / velum / upper_lips / lower_lips
+                "names": list(DEFAULT_ORGAN_NAMES),
             },
             "classifier": {"clf_hidden_dim": 16},
             "image_temporal": {"temporal_type": "none"},
@@ -553,7 +555,11 @@ def test_config_and_inference(root: Path) -> None:
     for key in ("multi_scale", "ms_layers", "organ_pooling", "detach_maps", "num_organs"):
         assert key in params, f"resolve_organ_model_params 缺少键 {key}"
     assert params["multi_scale"] is True and params["num_organs"] == NUM_ORGANS
-    assert params["organ_names"] == ["organ1", "organ2", "organ3", "organ4"]
+    assert params["organ_names"] == list(DEFAULT_ORGAN_NAMES), (
+        f"器官名应来自配置/默认值，实际 {params['organ_names']}"
+    )
+    # 默认名的语义顺序：灰度 1..4 → tongue / velum / upper_lips / lower_lips
+    assert list(DEFAULT_ORGAN_NAMES) == ["tongue", "velum", "upper_lips", "lower_lips"]
 
     broken = _make_config(root)
     broken["model"]["image_encoder"]["multi_scale"]["enabled"] = False
@@ -668,7 +674,7 @@ def test_train_step_integration(root: Path) -> None:
     assert seg_log["seg_batches"] == 1, f"应只跑 1 个 batch，实际 {seg_log['seg_batches']}"
     for organ in range(1, NUM_ORGANS + 1):
         assert f"seg_dice_o{organ}" in seg_log
-    assert "seg_dice_mean" in seg_log
+    assert "seg_dice_hard" in seg_log, "验证侧硬 Dice 均值键应为 seg_dice_hard"
     print("[PASS] T9 训练步/验证 Dice/优化器分组均符合约定")
 
 
