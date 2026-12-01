@@ -14,6 +14,7 @@ import torchvision.transforms as T
 import torchvision.transforms.functional as F
 import torchaudio
 
+from data.mask_geometry import frame_geometry, resolve_feature_cfg, window_geometry
 from data.slice_audio import extract_audio_segment
 
 
@@ -27,6 +28,10 @@ class USCAnnot16Dataset(Dataset):
     （``[3+4, H, W]``），供 ``img_mask_oracle`` 这条 oracle 上界流水线使用。mask 逻辑
     与数据源无关，因此 USC-TIMIT 子类只需覆盖四个命名规则类属性即可复用。
 
+    给了 ``geometry_cfg`` 时还会多返回键 ``"geometry"``（``[T, 48]`` 的逐帧几何量，
+    见 ``data/mask_geometry.py``）。几何量必须由 mask 推出，所以它与 ``use_mask`` 绑定：
+    只给 ``geometry_cfg`` 而 ``use_mask=False`` 会在构造期报错。
+
     音频通道不受 mask 开关影响：两种情况都解码真实波形，以便后续图像+音频+mask
     三模态同时训练时复用同一条数据路径。
 
@@ -35,6 +40,9 @@ class USCAnnot16Dataset(Dataset):
             ``data/splits.py`` 按阶段解析 ``data.train_mask`` / ``data.eval_mask`` 后
             传入，本类不读配置。
         mask_values: ``use_mask=True`` 时的 4 个器官灰度值，顺序即 one-hot 通道顺序。
+        geometry_cfg: ``model.geometry`` 配置块（或只含 ``dist_topk`` / ``smooth_kernel`` /
+            ``velocity`` 的子字典）；``None`` 表示不算几何量，此时 ``__getitem__`` 的返回
+            结构与改动前完全一致。
     """
 
     # 取邻帧用的文件名规则：类属性而非硬编码，USC-TIMIT 子类覆盖它们即可换命名习惯。
@@ -60,6 +68,7 @@ class USCAnnot16Dataset(Dataset):
         data_augment: bool | dict | None = False,
         use_mask: bool = False,
         mask_values=None,
+        geometry_cfg=None,
     ):
         self.df = dataframe.reset_index(drop=True)
         self.image_size = image_size
@@ -74,6 +83,13 @@ class USCAnnot16Dataset(Dataset):
         self.use_mask = bool(use_mask)
         self.mask_values = list(mask_values) if mask_values else None
         self._mask_lut = None
+        # 几何支线：几何量由 mask 推出，没有 mask 就没有输入，配置冲突必须早失败
+        self.geometry_cfg = None
+        if geometry_cfg is not None and not self.use_mask:
+            raise ValueError(
+                "geometry_cfg 需要 use_mask=True（几何量由器官 mask 推出）；"
+                "请同时打开 data.train_mask / data.eval_mask"
+            )
 
         # Normalize aug config: bool → dict for backward compat
         if isinstance(data_augment, bool):
@@ -161,6 +177,10 @@ class USCAnnot16Dataset(Dataset):
         # ------------------------------------------------------------------
         if self.use_mask:
             self._setup_mask_input()
+
+        # 放在 _setup_mask_input() 之后：解析参数不依赖 LUT，但依赖 mask_values 已校验
+        if geometry_cfg is not None:
+            self.geometry_cfg = resolve_feature_cfg(geometry_cfg)
 
     # ------------------------------------------------------------------
     # mask 输入（灰度值 → 类别 id 的查表与路径派生）
@@ -383,6 +403,74 @@ class USCAnnot16Dataset(Dataset):
         # 查表得到 [H, W] 的类别 id（fancy indexing 会拷贝一份）；unsqueeze 补上通道维
         return torch.from_numpy(self._mask_lut[arr]).unsqueeze(0)
 
+    def _read_mask_ids(self, mask_path) -> np.ndarray:
+        """读一张 mask 并查表成 id 图，**保持原始分辨率**（不缩放）。
+
+        Args:
+            mask_path: 该帧的 mask 文件路径。
+
+        Returns:
+            ``uint8 [H, W]``，取值 {0=背景, 1..4=器官}，编号由 ``mask_values`` 的顺序决定。
+
+        Raises:
+            ValueError: mask 不是 8 位单通道时抛出（多通道 / 16 位会让查表下标越界或
+                静默得到错误类别）。
+
+        Note:
+            与 :meth:`_load_mask_ids` 的区别只有「不缩放到 ``image_size``」：几何量在
+            缩放与仿射**之前**的原图上计算，尺度靠除以图边长归一化，因此与 ``img_size``
+            无关。这里刻意不复用后者，避免为了共用一行代码而改变已经过验证的 one-hot 路径。
+        """
+        mask = Image.open(mask_path)
+        arr = np.array(mask)
+        if arr.ndim != 2 or arr.dtype != np.uint8:
+            raise ValueError(
+                f"mask 须为 8 位单通道: {mask_path} "
+                f"(mode={mask.mode}, shape={arr.shape}, dtype={arr.dtype})"
+            )
+        return self._mask_lut[arr]
+
+    def _load_geometry_window(self, row, center_idx) -> torch.Tensor:
+        """读取窗口内 T 帧的几何特征 ``[T, 48]``，帧号与图像 / 音频窗口完全一致。
+
+        Args:
+            row: DataFrame 的一行，需含 ``mask_path``（``use_mask=True`` 时由
+                :meth:`_setup_mask_input` 派生）。
+            center_idx: 窗口中心帧号；与图像 / 音频共用同一个值，保证三者时间对齐
+                （``random_time_shift`` 平移后仍一致）。
+
+        Returns:
+            ``float32 [T, 48]``；``window_frames=1`` 时为 ``[1, 48]``（速度恒为 0）。
+
+        Raises:
+            ValueError: 邻帧路径改写到失败（见 :meth:`_rewrite_frame`），或 mask 不是
+                8 位单通道时抛出。
+
+        Note:
+            每帧 mask 会被读两次（图像窗口一次、这里一次）。首版接受这个 I/O 开销：
+            走图像窗口那条路时 mask 已缩到 ``image_size`` 并做了仿射，几何量不能再从
+            那里取。只读窗口内的 T 帧，不外扩（速度在窗口边界用单侧差分）。
+        """
+        statics, valids = [], []
+        topk = self.geometry_cfg["dist_topk"]
+        for offset in range(-self._half, self._half + 1):
+            fidx = center_idx + offset
+            mask_file = self._rewrite_frame(
+                row["mask_path"], fidx, self._MASK_RE, self._MASK_FMT
+            )
+            static, valid = frame_geometry(self._read_mask_ids(mask_file), topk=topk)
+            statics.append(static)
+            valids.append(valid)
+
+        geometry = window_geometry(
+            np.stack(statics),
+            np.stack(valids),
+            kernel=self.geometry_cfg["smooth_kernel"],
+            velocity=self.geometry_cfg["velocity"],
+        )
+        # from_numpy 共享内存但不复制；window_geometry 每次都新分配，故可安全零拷贝
+        return torch.from_numpy(geometry)
+
     def _load_image_mask_window(self, row, center_idx):
         """读一个窗口的图像 + 同帧 mask，拼成 ``[T, 7, H, W]``（T=1 时 ``[7, H, W]``）。
 
@@ -570,7 +658,8 @@ class USCAnnot16Dataset(Dataset):
             字典，键 ``image``/``audio``/``manner``/``place``/``voicing``/``vowel_backness``。
             ``image`` 在 ``use_mask=False`` 时为 ``[C,H,W]``（单帧）或 ``[T,C,H,W]``，
             ``use_mask=True`` 时 C = 3 + 4（后 4 通道是器官 one-hot）；place / voicing
-            在 silence/vowel 帧上是 ``-100``（CE 忽略值）。
+            在 silence/vowel 帧上是 ``-100``（CE 忽略值）。启用 ``geometry_cfg`` 时额外多
+            一个键 ``geometry``（``[T, 48]`` 逐帧几何量）；否则键集合与改动前相同。
 
         Note:
             音频始终真实解码并做 VTLP / pitch_shift / 时间平移，mask 模式也不例外：
@@ -594,6 +683,12 @@ class USCAnnot16Dataset(Dataset):
         center_idx, audio_segment = self._apply_random_shift(row, audio_segment)
 
         image = self._load_image_window(row, center_idx)
+        # 几何量与图像共用同一个 center_idx：几何窗口与图像窗口必须是同一批帧
+        geometry = (
+            self._load_geometry_window(row, center_idx)
+            if self.geometry_cfg is not None
+            else None
+        )
 
         vals = row[self.label_columns].values.astype(np.float32)
 
@@ -623,7 +718,7 @@ class USCAnnot16Dataset(Dataset):
             "vowel_backness": torch.tensor(vowel_backness, dtype=torch.float32),
         }
 
-        return {
+        sample = {
             "image": image,
             "audio": audio_segment,
             "labels": labels,
@@ -632,3 +727,7 @@ class USCAnnot16Dataset(Dataset):
             "frame": f"frame_{frame_idx:04d}",
             "frame_idx": frame_idx,
         }
+        if geometry is not None:
+            # 只有显式启用几何支线时才多这个键：普通流水线的 batch 内容与改动前一致
+            sample["geometry"] = geometry
+        return sample

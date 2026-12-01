@@ -6,6 +6,7 @@ from pathlib import Path
 from torch.utils.data import DataLoader
 
 from data.annot_16_prepare import build_dataframe_annot_16
+from data.mask_geometry import resolve_geometry_enabled
 from data.USCAnnot16Loader import USCAnnot16Dataset
 from data.USCTIMITLoader import USCTIMITDataset
 from data.timit_prepare import build_timit_dataframe
@@ -110,6 +111,32 @@ def resolve_use_mask(cfg_data: dict, phase: str = "train") -> bool:
     if phase == "eval":
         return eval_mask
     raise ValueError(f"phase 只能是 'train' 或 'eval'，实际得到: {phase!r}")
+
+
+def resolve_geometry_cfg(config: dict):
+    """按 ``model.geometry.enabled`` 决定要不要给 loader 传几何特征配置。
+
+    Args:
+        config: 完整配置；只读 ``model.geometry``。
+
+    Returns:
+        ``enabled`` 不为真（或没写 ``model.geometry``）时返回 ``None``，此时 loader 不会
+        多返回 ``geometry`` 键，batch 内容与改动前一致；否则返回 ``model.geometry`` 块本体，
+        由 loader 自己用 ``resolve_feature_cfg`` 解析 ``dist_topk`` / ``smooth_kernel`` /
+        ``velocity``。
+
+    Raises:
+        ValueError: ``enabled`` 不是布尔值时由
+            :func:`data.mask_geometry.resolve_geometry_enabled` 抛出。
+
+    Note:
+        几何量由 mask 推出，所以返回值非 None 时 loader 会要求 ``use_mask=True``——
+        这个校验在 ``USCAnnot16Dataset`` 构造期，不在这里重复。
+    """
+    cfg = (config.get("model") or {}).get("geometry")
+    if not resolve_geometry_enabled(cfg):
+        return None
+    return cfg
 
 
 def create_dataframe_annot_16(config: dict) -> pd.DataFrame:
@@ -227,6 +254,8 @@ def create_dataloader(
         与新的字典写法；``drop_last`` 仅在 train 上生效，供需要 batch 内负样本的对比学习使用。
         是否读 mask 由 :func:`resolve_use_mask` 决定（旧键 ``data.use_mask`` 走兼容分支），
         开关只看阶段、不看两者的 OR——详见该函数的 Note。
+        ``model.geometry.enabled: true`` 时 batch 会多一个 ``geometry`` 键（``[B, T, 48]``），
+        由 :func:`resolve_geometry_cfg` 判定；其余情况 batch 键集合不变。
     """
     cfg_data = config["data"]
     cfg_img = config["model"]["image_encoder"]
@@ -274,6 +303,8 @@ def create_dataloader(
         # mask 输入（oracle / img_organ）：默认关闭，关闭时数据集行为与旧版逐字节一致
         use_mask=use_mask,
         mask_values=cfg_data.get("mask_values"),
+        # 几何特征（model.geometry.enabled: true）：多返回一个 "geometry" 键
+        geometry_cfg=resolve_geometry_cfg(config),
         )
     
 
@@ -359,6 +390,7 @@ def create_timit_dataloader(dataframe, config: dict) -> DataLoader:
         解码后约 1GB，永久缓存会在每个 worker 里各占一份。
         是否读 mask 固定按评估阶段解析（``data.eval_mask``）：TIMIT 只出现在评估链路，
         因此不需要覆盖参数；oracle 流水线的历史 ckpt 靠 ``data.use_mask`` 兼容成 true。
+        ``model.geometry.enabled: true`` 时 batch 多一个 ``geometry`` 键，与训练侧同源。
     """
     cfg_data = config["data"]
     cfg_img = config["model"]["image_encoder"]
@@ -375,9 +407,11 @@ def create_timit_dataloader(dataframe, config: dict) -> DataLoader:
         audio_cache_size=cfg_data.get("timit_audio_cache_size", 8),
         # 评估时从 ckpt 内嵌 config 按评估阶段解析（data.eval_mask，旧键走兼容分支），
         # 因此 run_inference 不需要为 mask 单独选 loader；开启时 _audit_mask_coverage
-        # 会在构造期拦截缺 mask 的被试
+        # 会在构造期拦截缺 mask 的被试。几何支线（mode != "none"）同样靠 ckpt 内嵌的
+        # model.geometry 启用，取帧规则由 USCTIMITDataset 的类属性自动生效。
         use_mask=resolve_use_mask(cfg_data, "eval"),
         mask_values=cfg_data.get("mask_values"),
+        geometry_cfg=resolve_geometry_cfg(config),
     )
 
     return DataLoader(

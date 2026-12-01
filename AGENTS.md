@@ -25,6 +25,7 @@ Two multimodal designs coexist:
 - Train multimodal fusion: `python train_multimodal_fusion.py --config configs/multimodal_fusion_concat.yaml` (`fusion_type` ∈ concat | gated | cross_attention | mbt)
 - Train distillation (fusion teacher → img student): `python train_distill.py --config configs/distill_img_ResNet50_logit.yaml`（必须先在 `distill.teacher_ckpt` 填教师 ckpt 目录）
 - Train img_organ (训练期 mask 分割监督 → 推理只用图像): `python train_img_organ.py --config configs/img_organ_ResNet50.yaml`（要求 `data.train_mask: true` + `model.image_encoder.multi_scale.enabled: true`）
+- Train img_geo (只用器官边界几何量，无图像输入，不可部署): `python train_img_geo.py --config configs/img_geo_only_ResNet50.yaml`（要求 `model.geometry.enabled: true` + `data.train_mask` / `data.eval_mask` 都为 `true`）
 - Evaluate: `python -m src.eval.evaluate --checkpoint checkpoints/best_model.pt --log-dir logs/<experiment>_<YYYYMMDD_HHMMSS>`
   - `--eval-folds`: compare per-fold checkpoints (`checkpoints/best_model_fold_{1..5}.pt`).
   - `--eval-folds` 只对比 `data.train_fold` 中列出的折（未列出时对比全部已发现折），避免历史遗留折 checkpoint 干扰。
@@ -79,6 +80,7 @@ Shared across all pipelines:
 - Loss: `loss.lambda_*` per task; `loss.contrast_loss_name` ∈ {null, cosine, info_nce/infonce/nt_xent}; `loss.contrast_loss_kwargs` (`temperature`, `mask_same_label`); `loss.use_class_weights: true`.
 - Contrast model (`configs/contrast_post_temporal.yaml`): `model.contrast.{enabled,position,proj_dim,proj_hidden,dropout}`; `model.audio_branch.{checkpoint,freeze,cfg_from_checkpoint}` (`freeze` ∈ {all, backbone, none}; `checkpoint` may be a directory / file / `{fold}` template / `null` for the pretrained-only fallback — per-fold `best_model_fold_{fold}.pt` is auto-selected, with a warned fallback to `best_model.pt`); `train.{lr_contrast,drop_last}`（旧的 `select_metric` 已废弃，写了只会告警）；`model.contrast.enabled` and `loss.contrast_loss_name` must agree or startup raises. `configs/contrast_baseline_config.yaml` documents the removed token-projection (65→31) variant and no longer matches the code.
 - Fusion extras (`configs/multimodal_fusion_*.yaml`): `model.audio_modality_dropout.enabled`（训练期音频模态 dropout）；`model.ogm_ge.{enabled,alpha,modulation_starts_epoch,modulation_ends_epoch,noise_scale_multiplier,min_kept_batch_size,modulation_target}`（训练期 OGM-GE 梯度调制，默认 `enabled: false`；`modulation_target: auto` 在 Adam/AdamW 上把 k 施加到分支 param-group lr，因为梯度缩放会被 Adam 的 `m/sqrt(v)` 归一化抵消；默认值只在 `train_multimodal_fusion.resolve_ogm_ge_cfg` 维护，模型不读该块）。
+- 纯几何量流水线 (`configs/img_geo_only_ResNet50.yaml`, `train_img_geo.py` / `src/models/img_geo_model.py`)：**独立流水线**，不在 `img_mask` 里。`model.geometry.{enabled,dist_topk,smooth_kernel,velocity,hidden_dim,conv_layers,conv_kernel_size,conformer_layers,conformer_heads,conformer_kernel_size,dropout}` + `train.lr_geometry`。`enabled` 必须是 YAML 布尔值（字符串/数字报错，见 `data.mask_geometry.resolve_geometry_enabled`）。几何量由 `data/mask_geometry.py` 从**原尺寸** mask 算出（48 维 = 22 静态 + 22 速度 + 4 存在标志；`velocity: false` 时 26 维），因此 `enabled: true` 要求 `data.train_mask` **和** `data.eval_mask` 都为 `true`；模型是 `GeometryOnlyClassifier`（`resolve_geo_model_params` 统一解析，训练与推理共用），评估端模型族标签为 `image_geo`。
 
 ## Conventions & pitfalls
 
@@ -115,6 +117,7 @@ Shared across all pipelines:
 | `docs/plans/OGM_GE.md` | 多模态融合的 OGM-GE 梯度调制：单模态 logits 估计（`AudioVisionFusionModel.estimate_unimodal_logits`）、多任务置信度聚合（`compute_modality_confidence`）、系数/噪声公式、训练脚本接入点与消融计划。 |
 | `docs/plans/timit_cross_domain_plan.md` | USC-TIMIT 跨域评估改造：`data/timit_prepare.py` + `data/USCTIMITLoader.py` + `--eval-sets/--timit-root`，TIMIT 仅测试集、训练链路零改动。 |
 | `docs/plans/img_organ_plan.md` | `img_organ` 流水线（阶段 0 多尺度、阶段 0.5 mask 开关拆分、阶段 1~4 模型/训练/评估）+ `img_mask` oracle 对照与实验矩阵。 |
+| `docs/plans/img_mask_geometry_plan.md` | 几何支线原始设计：几何量定义（质心/面积/间距/速度/存在标志）、`data/mask_geometry.py`、`GeometryEncoder`，以及 G0（已实现为独立流水线 `img_geo`）/ E2 融合（未实现）的实验设计。 |
 
 ## Results clearfication
 Every result in the 'hpc' folder are the results of the experiments conducted on the HPC cluster. Other results outside the 'hpc' folder are the results of the experiments conducted on the local machine. DO NOT cofuse them.

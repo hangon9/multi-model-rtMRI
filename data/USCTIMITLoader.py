@@ -79,6 +79,7 @@ class USCTIMITDataset(USCAnnot16Dataset):
         audio_cache_size: int = 8,
         use_mask: bool = False,
         mask_values=None,
+        geometry_cfg=None,
     ):
         """构建 TIMIT 评估数据集。
 
@@ -102,6 +103,8 @@ class USCTIMITDataset(USCAnnot16Dataset):
                 所以开启时会在构造期做一次覆盖检查，缺 mask 直接报错。
             mask_values: 4 个器官灰度值，顺序即 one-hot 通道顺序；
                 ``use_mask=False`` 时不读。
+            geometry_cfg: ``model.geometry`` 配置块；透传给基类（几何量由 mask 推出，
+                因此要求 ``use_mask=True``）。不传时样本键集合与旧版一致。
 
         Note:
             ``train`` / ``data_augment`` / ``untrained_*`` 被固定为评估语义，不接受外部传入。
@@ -122,6 +125,7 @@ class USCTIMITDataset(USCAnnot16Dataset):
             data_augment=False,
             use_mask=use_mask,
             mask_values=mask_values,
+            geometry_cfg=geometry_cfg,
         )
 
         # 基类在 window_frames>1 时会静默丢掉窗口越界的首尾帧，这里把差值记下来并在构造时
@@ -138,7 +142,8 @@ class USCTIMITDataset(USCAnnot16Dataset):
         self.audio_cache: OrderedDict[str, np.ndarray] = OrderedDict()
 
         # mask 模式：本地 mask 只覆盖部分被试，构造期就查清并报错，
-        # 不要等跑到第 N 个 batch 才在 Image.open 里抛 FileNotFoundError
+        # 不要等跑到第 N 个 batch 才在 Image.open 里抛 FileNotFoundError。
+        # 几何支线由构造器保证「geometry_cfg 非空 ⇒ use_mask=True」，所以这里不必重复判
         if self.use_mask:
             self._audit_mask_coverage()
 

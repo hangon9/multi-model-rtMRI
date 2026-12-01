@@ -12,6 +12,11 @@ import torch.nn as nn
 
 from src.models.contrastive_model import AudioVisionContrastiveModel
 from src.models.audio_only_model import AudioMultiHeadClassifier
+from src.models.img_geo_model import (
+    GEO_MODES,
+    GeometryOnlyClassifier,
+    resolve_geo_model_params,
+)
 from src.models.img_mask_model import ImageMaskMultiheadClassifier
 from src.models.img_only_model import ImageMultiheadClassifier
 from src.models.img_organ_model import DEFAULT_ORGAN_EPS, NUM_ORGANS, ImageOrganMultiheadClassifier
@@ -51,6 +56,8 @@ _EXPERIMENT_TO_FAMILY: dict[str, str] = {
     "img_ViT":                            "image",
     # oracle 上界实验：结构与 image 同构但多一路 mask 输入，必须单独建模型
     "img_mask_oracle_ResNet50":           "image_mask",
+    # 纯几何量实验（输入是 [B,T,48]，没有图像）
+    "img_geo_only":                       "image_geo",
     # 训练期用 mask 做分割监督、推理只用图像（可部署）：器官 masked pooling
     "img_organ_ResNet50":                 "image_organ",
     "multimodal_fusion_concat":           "multimodal_fusion",
@@ -72,6 +79,8 @@ MODEL_FAMILY_ALIASES: dict[str, str] = {
     "image_mask": "image_mask",
     # 训练期 mask 做分割监督、推理只用图像（器官 masked pooling）
     "image_organ": "image_organ",
+    # 纯几何量（输入是 [B,T,48]，没有图像）；ckpt 里带 ``geometry.*`` 参数
+    "image_geo": "image_geo",
 }
 
 # 内部标签集合：``resolve_model_family_override`` 用它保证幂等（内部标签原样返回），
@@ -172,7 +181,7 @@ def _resolve_model_family(
 ) -> str:
     """
     Return the model-family tag ("contrastive" | "audio" | "image" |
-    "image_mask" | "image_organ" | "multimodal_fusion") for a checkpoint.
+    "image_mask" | "image_organ" | "image_geo" | "multimodal_fusion") for a checkpoint.
 
     Resolution order
     ────────────────
@@ -226,11 +235,14 @@ def _resolve_model_family(
             return family
         # Soft match for partial names (e.g. "wav_baseline" → audio)
         lname = experiment_name.lower()
-        # organ / mask 必须先判且 organ 优先：下面的 ("img", "resnet", ...) 会把含 img 的实验名
-        # 判成 image，那样新 ckpt 会被当普通 image 模型建出来，直到 load_state_dict 才报错。
-        # organ 比 mask 更具体：名字里两者都出现（如 img_organ_maskpool）时应当归 organ 族
+        # organ / mask / geo 必须先判：下面的 ("img", "resnet", ...) 会把含 img 的实验名判成
+        # image，那样新 ckpt 会被当普通 image 模型建出来，直到 load_state_dict 才报错。
+        # 三者按「具体 → 宽泛」排序：organ 比 mask 具体（img_organ_maskpool 归 organ），
+        # geo 是独立流水线，名字含 geo 但不会含 organ / mask
         if "organ" in lname:
             return "image_organ"
+        if "geo" in lname:
+            return "image_geo"
         if "mask" in lname:
             return "image_mask"
         if any(k in lname for k in ("img", "resnet", "vit", "distill", "kd")):
@@ -434,12 +446,39 @@ def _build_image_mask_model(
 
     Note:
         `mask_mode` 不在这里决定（默认 `gt`），由 :func:`run_inference` 在载入权重后设置，
-        供 E2/E3 诊断（mask 置零 / 打乱）复用同一个 ckpt。
+        供诊断（mask 置零 / 打乱）复用同一个 ckpt。
     """
     kwargs = _image_model_kwargs(config, classification_task)
     img_cfg = config.get("model", {}).get("image_encoder", {})
     kwargs["mask_channels"] = int(img_cfg.get("mask_channels", 4))
     return ImageMaskMultiheadClassifier(**kwargs).to(device)
+
+
+def _build_image_geo_model(
+    config: dict[str, Any],
+    classification_task: str,
+    device: torch.device,
+) -> GeometryOnlyClassifier:
+    """构建 img_geo（纯几何量）流水线的推理副本。
+
+    Args:
+        config: checkpoint 内嵌配置；读 ``model.geometry`` 与 ``model.classifier``。
+        classification_task: "" 表示四头多任务，否则为单任务名。
+        device: 建好模型随手 ``.to(device)``。
+
+    Returns:
+        参数未载入的 :class:`GeometryOnlyClassifier`，由 :func:`_load_state` 严格加载。
+
+    Note:
+        构造实参由 ``resolve_geo_model_params`` 给出——与 ``train_img_geo.py`` 共用同一入口，
+        否则 ``velocity`` / ``hidden_dim`` 一改就会出现「训练 48 维、推理 26 维」这种直到
+        ``load_state_dict`` 才暴露的错位。
+        ``geo_mode`` 不在这里决定（默认 ``gt``），由 :func:`run_inference` 在载入权重后设置。
+    """
+    params = resolve_geo_model_params(
+        config, classification_task, NUM_CLASSES[classification_task]
+    )
+    return GeometryOnlyClassifier(**params).to(device)
 
 
 def _build_image_organ_model(
@@ -506,6 +545,8 @@ def _build_model(
         return _build_image_model(config, classification_task, device)
     if model_family == "image_mask":
         return _build_image_mask_model(config, classification_task, device)
+    if model_family == "image_geo":
+        return _build_image_geo_model(config, classification_task, device)
     if model_family == "image_organ":
         return _build_image_organ_model(config, classification_task, device)
     if model_family == "multimodal_fusion":
@@ -554,15 +595,29 @@ def _load_state(model: nn.Module, state_dict: dict, model_family: str) -> None:
 
 
 def _require_eval_mask(config: dict, model_family: str, checkpoint_path) -> None:
-    """校核 ``image_mask`` 族在评估期真的会拿到 mask 通道."""
-    if model_family != "image_mask":
+    """校核 ``image_mask`` / ``image_geo`` 族在评估期真的会拿到 mask（或其衍生的几何量）。
+
+    Args:
+        config: checkpoint 内嵌配置。
+        model_family: 模型族标签；其它族直接返回。
+        checkpoint_path: 仅用于错误信息，便于定位是哪个 ckpt 的配置不对。
+
+    Raises:
+        ValueError: 这两族的 ckpt 在评估期不读 mask 时抛出。
+
+    Note:
+        ``image_geo`` 不把 mask 当输入通道，但几何量由 mask 推出，同样要求评估期读 mask，
+        所以这条检查对它同样成立。历史 checkpoint 只有 ``data.use_mask``，
+        ``resolve_use_mask`` 会按旧语义兼容成 true。
+    """
+    if model_family not in ("image_mask", "image_geo"):
         return
 
-    # 历史 checkpoint 只有 data.use_mask，resolve_use_mask 会按旧语义兼容成 true
     if not resolve_use_mask(config["data"], "eval"):
         raise ValueError(
-            f"{checkpoint_path} 属于 image_mask（oracle）族，模型输入需要器官 mask 通道，"
-            "但 ckpt 配置里的 data.eval_mask 为 false（dataloader 只会给 3 通道）。"
+            f"{checkpoint_path} 属于 {model_family} 族，模型输入需要器官 mask 通道"
+            "（或由 mask 推出的几何量），但 ckpt 配置里的 data.eval_mask 为 false"
+            "（dataloader 只会给 3 通道图像，也不会有 geometry 键）。"
             "请把 data.eval_mask 置为 true 后重新评估。"
         )
 
@@ -651,6 +706,19 @@ def _forward(
         image = batch["image"].to(device)
         return model(image=image)
 
+    if model_family == "image_geo":
+        # 纯几何流水线：模型只读 geometry（image 形参保留但与训练时一致地不使用）。
+        # geometry 缺失说明 ckpt 的 model.geometry.enabled 与数据层不一致，必须响亮失败
+        if "geometry" not in batch:
+            raise ValueError(
+                "image_geo 族需要 batch['geometry']，但数据层没有产出这个键；"
+                "请检查 ckpt 配置的 model.geometry.enabled 与 data.eval_mask"
+            )
+        return model(
+            image=batch["image"].to(device),
+            geometry=batch["geometry"].to(device),
+        )
+
     if model_family == "multimodal_fusion":
         image = batch["image"].to(device)
         audio = batch["audio"].to(device)
@@ -690,6 +758,7 @@ def run_inference_all_folds(
     timit_root: str | Path | None = None,
     timit_subjects: list[str] | None = None,
     mask_mode: str = "gt",
+    geo_mode: str = "gt",
 ) -> dict[int, tuple[dict, dict]]:
     """Run run_inference() for every discovered fold checkpoint.
 
@@ -702,6 +771,7 @@ def run_inference_all_folds(
         timit_root: USC-TIMIT 根目录，仅 ``mode == "timit"`` 时使用，透传给 ``run_inference``。
         timit_subjects: 仅评估这些被试验；None 表示全部。
         mask_mode: 仅 ``image_mask`` 族有效，透传给 ``run_inference``。
+        geo_mode: 仅 ``image_geo`` 族（纯几何量）有效，透传给 ``run_inference``。
 
     Returns:
         ``{fold_id: (results, meta)}``，键按 fold 升序（``discover_fold_checkpoints`` 已排序）。
@@ -725,6 +795,7 @@ def run_inference_all_folds(
             timit_root=timit_root,
             timit_subjects=timit_subjects,
             mask_mode=mask_mode,
+            geo_mode=geo_mode,
         )
     return results
 
@@ -741,6 +812,7 @@ def run_inference(
     timit_root: str | Path | None = None,
     timit_subjects: list[str] | None = None,
     mask_mode: str = "gt",
+    geo_mode: str = "gt",
 ) -> tuple[dict, dict]:
     """
     Load a checkpoint, detect its model type, run inference on the held-out
@@ -757,6 +829,8 @@ def run_inference(
     timit_subjects  : 只评估这些被试目录；None 表示全部。
     mask_mode       : 仅 ``image_mask`` 族有效；``"gt"`` 用真值 mask、``"zero"`` 置零、
                       ``"shuffle"`` 按样本打乱。E2/E3 诊断靠它复用同一份 ckpt。
+    geo_mode        : 仅 ``image_geo`` 族（纯几何量）有效；``"gt"`` 用真值几何量、
+                      ``"zero"`` 置零、``"shuffle"`` 按样本打乱。
 
     Model-family detection order
     ────────────────────────────
@@ -773,13 +847,15 @@ def run_inference(
     • "image"        → ImageMultiheadClassifier      (image branch)
     • "image_mask"   → ImageMaskMultiheadClassifier  (image + 真值 mask，oracle)
     • "image_organ"  → ImageOrganMultiheadClassifier (image + 预测软 mask，可部署)
+    • "image_geo"    → GeometryOnlyClassifier        (纯几何量，无图像，不可部署)
     • "multimodal_fusion" → AudioVisionFusionModel   (image + audio)
 
     Returns
     ───────
     results : dict[task, {"preds": ndarray, "labels": ndarray}]
     meta    : {fold, epoch, best_val_loss, classification_task, config,
-               model_family, experiment_name, domain, timit_root, timit_subjects,
+               model_family, mask_mode, geo_mode, experiment_name, domain,
+               timit_root, timit_subjects,
                n_frames_df, n_frames_evaluated, dropped_boundary_frames}
 
     Note
@@ -827,6 +903,15 @@ def run_inference(
             )
         model.mask_mode = mask_mode
         print(f"[inference] image_mask mask_mode={mask_mode}")
+
+    # 几何流水线：同样在载入权重后设置（只对带 geo_mode 属性的模型生效）
+    if hasattr(model, "geo_mode"):
+        if geo_mode not in GEO_MODES:
+            raise ValueError(
+                f"geo_mode 只能是 {list(GEO_MODES)}，实际得到: {geo_mode!r}"
+            )
+        model.geo_mode = geo_mode
+        print(f"[inference] geometry geo_mode={geo_mode}")
 
     # ── Test data ────────────────────────────────────────────────────────────
     # TIMIT 必须走专用 dataloader：它的图像命名不匹配基类的取邻帧正则
@@ -890,6 +975,8 @@ def run_inference(
         "model_family":        model_family,
         # mask 族的诊断开关（其余族为 None）：追溯结果时必须能看出 mask 是否被置零/打乱
         "mask_mode":           mask_mode if model_family == "image_mask" else None,
+        # 几何支线的诊断开关（无支线的模型为 None），与 mask_mode 同口径
+        "geo_mode":            geo_mode if hasattr(model, "geo_mode") else None,
         "experiment_name":     (
             config.get("experiment_name")
             or config.get("experiment", {}).get("name")
