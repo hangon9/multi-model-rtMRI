@@ -5,6 +5,7 @@
 并检查：
 
 - F1 选模推广后**所有**流水线都出 ``fold{N}_f1.png`` 与 ``all_folds_f1.png``；
+- 只有 img_organ 额外出 ``fold{N}_seg_dice_hard.png``（日志里有验证硬 Dice 列时）；
 - 缺 F1 列时只跳过 F1 图，其余图照出；
 - ``fold{N}_f1.png`` 的 best-epoch 竖线由 :func:`src.eval.f1.resolve_f1_best_epoch` 给（
   ckpt 的 ``epoch`` 字段优先，否则取四头 F1 均值的 argmax）；
@@ -77,6 +78,10 @@ def build_records(family: str, with_f1: bool = True) -> list:
         elif family == "kd":
             total = cls + 1.2  # kd（未乘 ramp）+ feat 的量级
             extra = {"loss_kd": 1.0, "loss_feat": 0.2}
+        elif family == "organ":
+            # img_organ：训练 loss 含分割项，同时写 seg_loss / seg_ce / seg_dice（软）
+            total = cls + 0.3
+            extra = {"seg_loss": 0.6, "seg_ce": 0.4, "seg_dice": 0.6}
         records.append(
             {**_common_record(epoch, "training", total, cls, heads), **extra}
         )
@@ -89,6 +94,14 @@ def build_records(family: str, with_f1: bool = True) -> list:
         val_extra = {}
         if family == "contrast":
             val_extra = {"contrast_loss": 0.6}
+        if family == "organ":
+            # 验证集硬 Dice：均值 + 逐器官（只有 img_organ 会写这几个键）
+            val_extra.update(
+                {
+                    "seg_dice_hard": 0.4 + 0.05 * epoch,
+                    **{f"seg_dice_o{organ}": 0.3 + 0.04 * organ for organ in (1, 2, 3, 4)},
+                }
+            )
         # F1 选模推广后所有流水线都写 f1；image_only / audio_only 仍是 fusion 专属诊断
         if with_f1:
             val_extra["f1"] = {"mean": 0.6, **{head: 0.6 for head in HEADS}}
@@ -116,6 +129,12 @@ def build_config(family: str) -> dict:
         return {"experiment_name": "contrast_post_temporal", "model": {"contrast": {"enabled": True}}}
     if family.startswith("fusion"):
         return {"experiment_name": "multimodal_fusion_concat", "model": {"fusion": {"fusion_type": "concat"}}}
+    if family.startswith("organ"):
+        # img_organ：实验名含 img 所以仍归 image 画图族，但日志里多一套硬 Dice 列
+        return {
+            "experiment_name": "img_organ_ResNet50",
+            "model": {"organ": {"organ_pooling": True, "detach_maps": False}},
+        }
     if family.startswith("audio"):
         return {"experiment_name": "wav_baseline", "model": {}}
     return {"experiment_name": "img_baseline", "model": {}}
@@ -145,6 +164,34 @@ def run_family(family: str, root: Path, with_f1: bool = True) -> set:
     return {path.name for path in figures.glob("*.png")}
 
 
+def check_organ_names() -> None:
+    """校验 img_organ 的器官名回退与图例文案（图上要显示真实器官名）。
+
+    Note:
+        默认名必须与 ``data.mask_values`` 的灰度顺序一致：1→tongue、2→velum、
+        3→upper_lips、4→lower_lips；图例还会带上灰度值，方便和 mask 对回去。
+    """
+    from src.eval.visualize import (
+        _ORGAN_DEFAULT_NAMES,
+        _organ_label,
+        _organ_names_from_meta,
+    )
+
+    expected = ("tongue", "velum", "upper_lips", "lower_lips")
+    assert _ORGAN_DEFAULT_NAMES == expected, f"默认器官名不对：{_ORGAN_DEFAULT_NAMES}"
+    # 没有 ckpt 元信息 / 配置里没写 names：回退到默认名
+    assert _organ_names_from_meta({}) == expected
+    # 配置里写了 names：优先用配置（长度不对时回退）
+    custom = {"config": {"model": {"organ": {"names": ["a", "b", "c", "d"]}}}}
+    assert _organ_names_from_meta(custom) == ("a", "b", "c", "d")
+    assert _organ_names_from_meta({"config": {"model": {"organ": {"names": ["x"]}}}}) == expected
+    # 图例：1-based 编号 → 名字；越界时退回 organ{k}
+    assert _organ_label(1, expected) == "tongue"
+    assert _organ_label(4, expected) == "lower_lips"
+    assert _organ_label(5, expected) == "organ5"
+    print("[OK] img_organ 器官名（tongue/velum/upper_lips/lower_lips）与图例文案")
+
+
 def main() -> None:
     """按流水线逐个校验图集，失败时抛 AssertionError。"""
     base = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(tempfile.mkdtemp(prefix="plotcheck_"))
@@ -172,6 +219,8 @@ def main() -> None:
         "fusion": common,
         "contrast": common | {"fold1_loss_components.png"},
         "kd": kd_common | {"fold1_loss_components.png"},
+        # img_organ 多一套验证硬 Dice 折线图（其它流水线不该有）
+        "organ": common | {"fold1_seg_dice_hard.png"},
     }
 
     failures = []
@@ -192,6 +241,7 @@ def main() -> None:
     check_f1_best_epoch()
     failures.extend(check_f1_legends())
     check_family_not_from_f1_column(base, failures)
+    check_organ_names()
 
     if failures:
         raise AssertionError("\n".join(failures))

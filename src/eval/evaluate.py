@@ -59,6 +59,7 @@ from src.eval.visualize import (
     plot_all_folds_val_loss,
     plot_all_folds_f1,
     plot_fold_f1,
+    plot_fold_seg_dice_hard,
     plot_heads_test_set_performance,
     plot_task_prf1,
     plot_task_confusion,
@@ -737,6 +738,8 @@ def _generate_loss_plots(
     - kd：再加 ``fold{N}_loss_components.png``（CLS / KD / KD-Feat / Total，
       前三格里的蒸馏项只有 train 侧）；kd **不出** ``fold{N}_loss.png``，因为它的
       train loss 含蒸馏而 val loss 不含，两者不同口径。
+    - img_organ（仅当日志里有验证硬 Dice 列）：再加 ``fold{N}_seg_dice_hard.png``
+      （主曲线 = 逐器官硬 Dice 均值，细虚线 = 每个器官），竖线仍是“被 F1 选中的 epoch”。
 
     Note:
         best epoch 的竖线只画在 F1 图上（F1 是五个流水线的选模口径），loss 图不再标记最优
@@ -785,6 +788,9 @@ def _generate_loss_plots(
             # family 决定图例名（image_model / audio_model / multimodal / …），
             # 不能硬编码成 multimodal，否则五条流水线看起来都一样
             plot_fold_f1(df_fold, fold, figures_dir, meta=meta, family=family)
+        # img_organ 才有验证硬 Dice 列；其它流水线该列全 NaN，这里直接跳过
+        if _has_seg_dice_data(df_fold):
+            plot_fold_seg_dice_hard(df_fold, fold, figures_dir, meta=meta)
         print(f"[evaluate] Saved loss/F1 plots for fold {fold} (family={family})")
 
     if histories:
@@ -813,6 +819,21 @@ def _has_f1_data(df) -> bool:
         if column in df.columns and df[column].notna().any():
             return True
     return False
+
+
+def _has_seg_dice_data(df) -> bool:
+    """判断该折日志里是否有可画的验证硬 Dice（``img_organ`` 专属）。
+
+    Args:
+        df: 单折 DataFrame。
+
+    Returns:
+        ``val_seg_dice_hard`` 存在且有非 NaN 值时返回 True。列本身对所有 run 都存在
+        （:mod:`src.eval.parse_logs` 统一建列），所以必须看值；非 img_organ 的 run 恒为
+        False，也就不会多出空白的 Dice 图。
+    """
+    column = "val_seg_dice_hard"
+    return column in df.columns and df[column].notna().any()
 
 
 def _warn_missing_plot_columns(family: str, loss_df) -> None:

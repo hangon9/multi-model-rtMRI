@@ -36,9 +36,14 @@ Two multimodal designs coexist:
   - Loss 曲线按 pipeline 自动分化（`visualize.resolve_plot_family` 读 ckpt config 判定）：所有 pipeline 出
   - 图集：**所有 pipeline** 都出 `all_folds_val_loss.png` + `fold{N}_head_loss.png` + `fold{N}_f1.png` +
     `all_folds_f1.png`；除 kd 外还出 `fold{N}_loss.png`；contrast / kd 另出
-    `fold{N}_loss_components.png`（kd 为 cls/kd/kd_feat/total 四格）。
+    `fold{N}_loss_components.png`（kd 为 cls/kd/kd_feat/total 四格）；**img_organ** 额外出一套
+    `fold{N}_seg_dice_hard.png`（验证集硬 Dice 走势：主线 = 逐器官均值，细虚线 = 每个器官，
+    图例用真实器官名 tongue / velum / upper_lips / lower_lips 并附灰度值；
+    由日志里是否有 `seg_dice_hard` 决定，其它 pipeline 不受影响）。
   - best epoch 竖线**只画在 F1 图**上（取自 ckpt 的 `epoch`，缺失时退回 `val_f1_*` 逐 epoch 均值 argmax）；
-    loss 图不标 best epoch。旧 run 的 `metrics.jsonl` 无 `f1` 字段 → 只告警、不出 F1 图。
+    loss 图不标 best epoch。`fold{N}_seg_dice_hard.png` 上也有竖线，那是“被 F1 选中的 epoch”
+    （选模不看 Dice，图例已写明），不是 Dice 最优 epoch。旧 run 的 `metrics.jsonl` 无 `f1` 字段 →
+    只告警、不出 F1 图。
   - 跑完所有 `--eval-sets` 后额外产出 `eval/figures/heads_test_set_performance.png` +
     `eval/metrics/heads_test_set_summary.json`：x 轴四个头 + `overall`，按测试集分组，
     每个柱用**它自己的**跳折标准差作误差线（ddof=0）；单独某柱不足 2 折时只该柱不画误差线，

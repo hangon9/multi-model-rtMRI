@@ -637,6 +637,152 @@ def plot_fold_f1(
     plt.close(fig)
 
 
+#: img_organ 的器官名，与 ``data.mask_values`` 的**顺序**一一对应（默认灰度 1..4 =
+#: tongue / velum / upper_lips / lower_lips）。图例优先用 ckpt config 里的
+#: ``model.organ.names``，缺失时回退到这里。
+_ORGAN_DEFAULT_NAMES = ("tongue", "velum", "upper_lips", "lower_lips")
+
+
+def _organ_label(organ: int, names: Sequence[str]) -> str:
+    """器官编号 → 图例用的名字（越界时退回 ``organ{k}``）。
+
+    Args:
+        organ: 器官编号，1-based（与 ``names`` 的下标差 1）。
+        names: 器官名字序列，长度应 >= ``organ``。
+
+    Returns:
+        图例字符串，形如 ``tongue``；配置里的名字个数不足时退回 ``organ3`` 这类通用名，
+        而不是抛错——画图不应因为日志 / ckpt 里少一个名字就中止。
+    """
+    if 1 <= organ <= len(names):
+        return str(names[organ - 1])
+    return f"organ{organ}"
+
+
+def _organ_names_from_meta(meta: Optional[Mapping[str, Any]]) -> Sequence[str]:
+    """从 ckpt 元信息里取器官名，取不到就用默认值。
+
+    Args:
+        meta: :func:`load_checkpoint_meta` 的输出（本质是 ckpt 内容）；可为 ``None``。
+
+    Returns:
+        器官名字序列；优先读 ``config.model.organ.names``（训练配置里的标注），缺失、类型
+        不对或长度不等于 4 时回退到 :data:`_ORGAN_DEFAULT_NAMES`。
+    """
+    config = (meta or {}).get("config") or {}
+    names = ((config.get("model") or {}).get("organ") or {}).get("names")
+    if isinstance(names, (list, tuple)) and len(names) == len(_ORGAN_DEFAULT_NAMES):
+        return tuple(str(name) for name in names)
+    return _ORGAN_DEFAULT_NAMES
+
+
+def _organ_dice_columns(df: pd.DataFrame, organs: Sequence[int]) -> List[int]:
+    """返回 ``df`` 里真实存在且有非 NaN 值的器官编号列表。
+
+    Args:
+        df: 单折历史 DataFrame（:func:`src.eval.parse_logs.parse_training_log` 产物）。
+        organs: 候选器官编号（1..4，与 ``data.mask_values`` 顺序一致）。
+
+    Returns:
+        按 ``organs`` 顺序排列、``val_seg_dice_o{k}`` 列存在且至少有一个非 NaN 值的器官编号。
+
+    Note:
+        逐器官列在非 img_organ 的 run 里也会存在（但全 NaN），所以必须用 ``notna().any()``
+        而不能只看列名。
+    """
+    present: List[int] = []
+    for organ in organs:
+        column = f"val_seg_dice_o{organ}"
+        if column in df.columns and df[column].notna().any():
+            present.append(organ)
+    return present
+
+
+def plot_fold_seg_dice_hard(
+    df: pd.DataFrame,
+    fold: int,
+    out_dir: Path,
+    meta: Optional[Mapping[str, Any]] = None,
+    organs: Sequence[int] = (1, 2, 3, 4),
+) -> bool:
+    """绘制单折验证集**硬 Dice** 走势（img_organ 专属），写出 ``fold{N}_seg_dice_hard.png``。
+
+    Args:
+        df: 单折历史 DataFrame，需含 ``epoch`` 与 ``val_seg_dice_hard``；逐器官列
+            ``val_seg_dice_o{k}`` 存在时会一并画成细虚线。
+        fold: 折号，用于标题与文件名。
+        out_dir: 图片输出目录（已存在）。
+        meta: 该折 ckpt 的元信息，用于取被选中的 epoch（优先 ``epoch`` 字段）。
+        organs: 要画的器官编号。
+
+    Returns:
+        True 表示已写出图片；没有可用的硬 Dice 列（非 img_organ 的 run）时返回 False，
+        不写文件且不报错，由调用方决定要不要告警。
+
+    Note:
+        主曲线是 ``val_seg_dice_hard``（逐器官硬 Dice 的均值），细虚线是单个器官（图例用器官名，
+        优先从 ckpt config 的 ``model.organ.names`` 取，默认 tongue / velum / upper_lips /
+        lower_lips，对应 ``data.mask_values`` 的灰度 1..4）。竖线标的是
+        **被 F1 选中的 epoch**（与其它流水线的竖线口径一致），不是 Dice 最大的 epoch——
+        选模不看 Dice，两者可能不在同一个 epoch，图例里已写明。
+        验证集的 Dice 只在前 ``train.seg_eval_batches`` 个 batch 上抽算，本身有采样噪声，
+        不要把它当成全量验证精度。
+    """
+    column = "val_seg_dice_hard"
+    if column not in df.columns or not df[column].notna().any():
+        return False
+
+    main_curve = df[["epoch", column]].dropna()
+    if main_curve.empty:
+        return False
+
+    organ_names = _organ_names_from_meta(meta)
+    fig, ax = plt.subplots(figsize=(9.5, 5.5))
+    ax.plot(
+        main_curve["epoch"],
+        main_curve[column],
+        marker="o",
+        linewidth=2.0,
+        color="tab:blue",
+        label="mean of organs (hard)",
+    )
+
+    for organ in _organ_dice_columns(df, organs):
+        sub = df[["epoch", f"val_seg_dice_o{organ}"]].dropna()
+        ax.plot(
+            sub["epoch"],
+            sub[f"val_seg_dice_o{organ}"],
+            marker=".",
+            linewidth=1.0,
+            linestyle="--",
+            alpha=0.75,
+            # 图例带灰度值，方便和 data.mask_values 的顺序对回去
+            label=f"{_organ_label(organ, organ_names)} (gray={organ})",
+        )
+
+    best_epoch, _ = resolve_f1_best_epoch(df, meta, tasks=_F1_TASKS)
+    if best_epoch is not None:
+        # 竖线图例必须写明这是 F1 选模的 epoch，否容易被误读成“Dice 最优 epoch”
+        value = df.loc[df["epoch"] == best_epoch, column].dropna()
+        marker_label = (
+            f"best epoch={best_epoch} (F1-selected, dice={float(value.iloc[0]):.3f})"
+            if not value.empty
+            else f"best epoch={best_epoch} (F1-selected)"
+        )
+        ax.axvline(best_epoch, linestyle="--", linewidth=1.2, color="gray", label=marker_label)
+
+    ax.set_title(f"Fold {fold} Validation Hard Dice (img_organ)")
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel("Hard Dice")
+    ax.set_ylim(0, 1.05)
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    fig.savefig(out_dir / f"fold{fold}_seg_dice_hard.png", dpi=200)
+    plt.close(fig)
+    return True
+
+
 def plot_all_folds_f1(histories: Mapping[int, pd.DataFrame], out_dir: Path) -> bool:
     """绘制跳折验证 F1 对比图（四头 F1 均值，每折一条曲线）。
 

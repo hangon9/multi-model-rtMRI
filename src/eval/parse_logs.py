@@ -28,6 +28,9 @@ import pandas as pd
 #: 四个分类头，顺序与数据集 / evaluate.CLASS_NAMES 一致
 _HEAD_TASKS = ("manner", "place", "voicing", "vowel_backness")
 
+#: img_organ 分割头的器官编号（与 ``data.mask_values`` 顺序一致），用于补验证硬 Dice 列
+_ORGAN_IDS = (1, 2, 3, 4)
+
 #: 与来源无关的规范损失列（不含 fold / epoch 以及仅在 jsonl 路径存在的辅助列）
 _LOSS_COLUMNS = (
     "train_loss",
@@ -160,6 +163,9 @@ def _parse_metrics_jsonl(metrics_path: Path) -> pd.DataFrame:
                 "val_audio_only_f1_place":   float("nan"),
                 "val_audio_only_f1_voicing": float("nan"),
                 "val_audio_only_f1_vowel_backness": float("nan"),
+                # img_organ 专属：验证集硬 Dice（均值 + 逐器官）；其它流水线跑完整 run 都是 NaN
+                "val_seg_dice_hard": float("nan"),
+                **{f"val_seg_dice_o{organ}": float("nan") for organ in _ORGAN_IDS},
                 "train_lr":          float("nan"),
                 "val_lr":            float("nan"),
                 "timestamp_train":   None,
@@ -227,6 +233,14 @@ def _parse_metrics_jsonl(metrics_path: Path) -> pd.DataFrame:
                 "val_audio_only_f1_place":   float(audio_only_f1.get("place",   float("nan"))),
                 "val_audio_only_f1_voicing": float(audio_only_f1.get("voicing", float("nan"))),
                 "val_audio_only_f1_vowel_backness": float(audio_only_f1.get("vowel_backness", float("nan"))),
+                # img_organ 的验证集硬 Dice：均值 + 逐器官（其它 run 没这几个键 → NaN）
+                "val_seg_dice_hard": float(rec.get("seg_dice_hard", float("nan"))),
+                **{
+                    f"val_seg_dice_o{organ}": float(
+                        rec.get(f"seg_dice_o{organ}", float("nan"))
+                    )
+                    for organ in _ORGAN_IDS
+                },
                 "val_lr":          lr,
                 "timestamp_val":   ts,
             })
