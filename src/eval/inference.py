@@ -15,7 +15,7 @@ from src.models.audio_only_model import AudioMultiHeadClassifier
 from src.models.img_geo_model import (
     GEO_MODES,
     GeometryOnlyClassifier,
-    resolve_geo_model_params,
+    resolve_geometry_config,
 )
 from src.models.img_mask_model import ImageMaskMultiheadClassifier
 from src.models.img_only_model import ImageMultiheadClassifier
@@ -56,6 +56,8 @@ _EXPERIMENT_TO_FAMILY: dict[str, str] = {
     "img_ViT":                            "image",
     # oracle 上界实验：结构与 image 同构但多一路 mask 输入，必须单独建模型
     "img_mask_oracle_ResNet50":           "image_mask",
+    # E2：同样的 mask 模型 + 零初始化的几何支线（仍属 image_mask 族）
+    "img_mask_geo_fuse":                  "image_mask",
     # 纯几何量实验（输入是 [B,T,48]，没有图像）
     "img_geo_only":                       "image_geo",
     # 训练期用 mask 做分割监督、推理只用图像（可部署）：器官 masked pooling
@@ -237,14 +239,15 @@ def _resolve_model_family(
         lname = experiment_name.lower()
         # organ / mask / geo 必须先判：下面的 ("img", "resnet", ...) 会把含 img 的实验名判成
         # image，那样新 ckpt 会被当普通 image 模型建出来，直到 load_state_dict 才报错。
-        # 三者按「具体 → 宽泛」排序：organ 比 mask 具体（img_organ_maskpool 归 organ），
-        # geo 是独立流水线，名字含 geo 但不会含 organ / mask
+        # 三者的顺序按「谁更特定」排：img_organ_* → organ；img_mask_*（含 E2 的
+        # img_mask_geo_fuse）→ mask；只有名字里确实没有 mask / organ 时才归 geo（G0 的
+        # img_geo_only）。两边都由同一个构建函数按 mode 选类，族只决定 forward 传哪些键。
         if "organ" in lname:
             return "image_organ"
-        if "geo" in lname:
-            return "image_geo"
         if "mask" in lname:
             return "image_mask"
+        if "geo" in lname:
+            return "image_geo"
         if any(k in lname for k in ("img", "resnet", "vit", "distill", "kd")):
             return "image"
         if any(k in lname for k in ("fusion", "multimodal")):
@@ -435,22 +438,37 @@ def _build_image_mask_model(
     config: dict[str, Any],
     classification_task: str,
     device: torch.device,
-) -> ImageMaskMultiheadClassifier:
-    """构建 oracle 流水线的推理副本（图像 + 真值 mask 双输入）。
+) -> nn.Module:
+    """构建 img_mask 族（含几何量模式）的推理副本。
 
     Args:
         config: checkpoint 内嵌配置；除图像族的键外还读
-            `model.image_encoder.mask_channels` / `img_size`。
+            `model.image_encoder.mask_channels` / `img_size` 与 `model.geometry`。
         classification_task: "" 表示四头多任务，否则为单任务名。
         device: 建好模型随手 `.to(device)`。
 
+    Returns:
+        按 ``model.geometry.mode`` 选类：
+
+        * ``"none"``（E1）/ ``"fuse"``（E2）→ :class:`ImageMaskMultiheadClassifier`
+          （``fuse`` 时它内部自带零初始化的几何支线）；
+        * ``"only"``（G0）→ :class:`src.models.img_geo_model.GeometryOnlyClassifier`。
+
     Note:
-        `mask_mode` 不在这里决定（默认 `gt`），由 :func:`run_inference` 在载入权重后设置，
-        供诊断（mask 置零 / 打乱）复用同一个 ckpt。
+        `mask_mode` / `geo_mode` 不在这里决定（默认 `gt`），由 :func:`run_inference` 在载入
+        权重后设置，供诊断（置零 / 打乱）复用同一个 ckpt。
+        两类模型的构造实参来自同一份 `_image_model_kwargs` + `mask_channels` + `geometry`，
+        与训练侧 `resolve_mask_model_params` 同源；否则 ``velocity`` 一改就会出现
+        「训练 48 维、推理 26 维」这种直到 ``load_state_dict`` 才暴露的错位。
     """
     kwargs = _image_model_kwargs(config, classification_task)
     img_cfg = config.get("model", {}).get("image_encoder", {})
     kwargs["mask_channels"] = int(img_cfg.get("mask_channels", 4))
+    geometry_cfg = resolve_geometry_config((config.get("model") or {}).get("geometry"))
+    kwargs["geometry"] = geometry_cfg
+    if geometry_cfg["mode"] == "only":
+        # G0：几何量 + 分类头；kwargs 里的图像专用键被 GeometryOnlyClassifier 的 **_ 吸收
+        return GeometryOnlyClassifier(**kwargs).to(device)
     return ImageMaskMultiheadClassifier(**kwargs).to(device)
 
 
@@ -459,26 +477,22 @@ def _build_image_geo_model(
     classification_task: str,
     device: torch.device,
 ) -> GeometryOnlyClassifier:
-    """构建 img_geo（纯几何量）流水线的推理副本。
+    """构建纯几何量流水线（``image_geo`` 族）的推理副本。
 
     Args:
-        config: checkpoint 内嵌配置；读 ``model.geometry`` 与 ``model.classifier``。
+        config: checkpoint 内嵌配置。
         classification_task: "" 表示四头多任务，否则为单任务名。
         device: 建好模型随手 ``.to(device)``。
 
     Returns:
-        参数未载入的 :class:`GeometryOnlyClassifier`，由 :func:`_load_state` 严格加载。
+        参数未载入的模型，由 :func:`_load_state` 严格加载。
 
     Note:
-        构造实参由 ``resolve_geo_model_params`` 给出——与 ``train_img_geo.py`` 共用同一入口，
-        否则 ``velocity`` / ``hidden_dim`` 一改就会出现「训练 48 维、推理 26 维」这种直到
-        ``load_state_dict`` 才暴露的错位。
-        ``geo_mode`` 不在这里决定（默认 ``gt``），由 :func:`run_inference` 在载入权重后设置。
+        实现就是 :func:`_build_image_mask_model`：``mode == "only"`` 时它已经建的是
+        ``GeometryOnlyClassifier``。单独留一层是因为实验名里带 ``geo`` 的 ckpt 会被判成
+        ``image_geo`` 族，保持「族 → 构建函数」一一对应比让两个族共用一个名字清楚。
     """
-    params = resolve_geo_model_params(
-        config, classification_task, NUM_CLASSES[classification_task]
-    )
-    return GeometryOnlyClassifier(**params).to(device)
+    return _build_image_mask_model(config, classification_task, device)
 
 
 def _build_image_organ_model(
@@ -698,26 +712,19 @@ def _forward(
             attn_mask = attn_mask.to(device)
         return model(audio=audio, attention_mask=attn_mask)
 
-    if model_family in ("image", "image_mask", "image_organ"):
-        # image_mask 族的 mask 已经在 image 张量里（数据层拼好的 [B,T,3+4,H,W]），
-        # 因此与 image 族同一路调用；不能只传 3 通道灰度图，模型会因通道数不符而报错
+    if model_family in ("image", "image_mask", "image_organ", "image_geo"):
+        # image_mask / image_geo 族的 mask 已经在 image 张量里（数据层拼好的 [B,T,3+4,H,W]），
+        # 因此与 image 族同一路调用；不能只传 3 通道灰度图，模型会因通道数不符而报错。
         # image_organ 族反过来：训练期可能给 7 通道，模型内部只取前 3 通道，评估期
-        # eval_mask=false 时给 3 通道，两种情况输出相同
+        # eval_mask=false 时给 3 通道，两种情况输出相同。
+        # geometry 键只在 model.geometry.mode != "none" 时存在（数据层按 ckpt config 决定）：
+        # 存在就传（G0 / E2），不存在就不传（E1 / 普通图像流水线），“是否需要几何量”由模型
+        # 自己判断（G0 与 fused 模型都会在缺键时报错）。
         image = batch["image"].to(device)
+        geometry = batch.get("geometry")
+        if geometry is not None:
+            return model(image=image, geometry=geometry.to(device))
         return model(image=image)
-
-    if model_family == "image_geo":
-        # 纯几何流水线：模型只读 geometry（image 形参保留但与训练时一致地不使用）。
-        # geometry 缺失说明 ckpt 的 model.geometry.enabled 与数据层不一致，必须响亮失败
-        if "geometry" not in batch:
-            raise ValueError(
-                "image_geo 族需要 batch['geometry']，但数据层没有产出这个键；"
-                "请检查 ckpt 配置的 model.geometry.enabled 与 data.eval_mask"
-            )
-        return model(
-            image=batch["image"].to(device),
-            geometry=batch["geometry"].to(device),
-        )
 
     if model_family == "multimodal_fusion":
         image = batch["image"].to(device)

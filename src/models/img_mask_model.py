@@ -2,7 +2,8 @@
 
 职责：
     给 `img_mask_oracle` 这条**不可部署**的诊断流水线提供网络：输入是
-    `[B, T, 3+4, H, W]`（前 3 通道灰度图、后 4 通道器官 one-hot），输出与
+    `[B, T, 3+4, H, W]`（前 3 通道灰度图、后 4 通道器官 one-hot），可选再加一路
+    `[B, T, 48]` 的逐帧几何量（`model.geometry.mode == "fuse"`，即 E2），输出与
     `ImageMultiheadClassifier` 完全一致的 `{"logits", "pooled_embedding"}`。
 
     mask 特征通过一路**零初始化的并行卷积**加到 `conv1` 输出上，而不是把 `conv1` 改成 7 通道：
@@ -17,6 +18,11 @@
     - 不改 `ImageMultiheadClassifier` / `train_img_baseline.py` 的任何行为（`AGENTS.md` 允许复用
       img baseline 的组件）。
 
+    **只用几何量的模型不在本文件**：`GeometryOnlyClassifier`（`mode: "only"`）在
+    `src/models/img_geo_model.py`。本文件的 E2（`mode: "fuse"`）借用那里的 `GeometryEncoder`
+    与 `apply_geo_mode` —— 几何编码器只允许定义一次，否则 only / fuse 两条实验的编码器
+    会因构造处不同而不可比。
+
 层次：模型层，只依赖 `src/models/` 内的编码器、时序模块与分类头。
 线程/生命周期：纯 `nn.Module`，无可变全局状态；`mask_mode` 只是评估期的诊断开关。
 """
@@ -26,6 +32,11 @@ import torch.nn as nn
 
 from src.models.classifier import ClassificationHead
 from src.models.img_encoder import ResNet50Encoder
+from src.models.img_geo_model import (
+    apply_geo_mode,
+    build_geometry_encoder,
+    resolve_geometry_config,
+)
 from src.models.img_only_model import ImageTemporalEncoder
 
 
@@ -110,12 +121,17 @@ class ImageMaskMultiheadClassifier(nn.Module):
         mask_mode: 评估期诊断开关，`"gt"` 用真值 mask、`"zero"` 把 mask 置零、`"shuffle"`
             按样本整体打乱窗口内的 mask（保留窗口内部时间一致性）。只影响 forward，
             不参与选模。
+        geometry: `model.geometry` 配置块。`mode == "fuse"` 时多建一路几何编码器 + 一个
+            **零初始化**的线性投影 `geo_fusion`，把几何向量残差加到池化特征上；`"none"` /
+            未给时不建任何几何参数（参数名与旧 checkpoint 完全一致）；`"only"` 被拒
+            （那个场景应该用 `src.models.img_geo_model.GeometryOnlyClassifier`）。
         **_: 吸收 baseline 的 ViT 专用键（`patch_size` / `hidden_size` / `mlp_dim` /
             `num_layers` / `num_heads` / `img_size`）；本模型只支持 ResNet50，这些键不会被使用，
             之所以保留是为了让训练脚本的 `resolve_model_params` 产物能直接展开成实参。
 
     Raises:
-        ValueError: `mask_channels` 与输入张量通道数不一致时由 forward 抛出。
+        ValueError: `mask_channels` 与输入张量通道数不一致时由 forward 抛出；`geometry`
+            的 `mode` 为 `"only"` 时构造期就报错。
     """
 
     #: 支持的编码器；首版只做 ResNet50（ViT 需要另写同构的并行 patch 卷积）
@@ -136,6 +152,7 @@ class ImageMaskMultiheadClassifier(nn.Module):
         conformer_heads=8,
         conv_kernel_size=5,
         mask_mode="gt",
+        geometry=None,
         **_,
     ):
         super().__init__()
@@ -173,7 +190,28 @@ class ImageMaskMultiheadClassifier(nn.Module):
             gated=True,
         )
 
-    def forward(self, image, classification_task=None):
+        # ---- 几何支线（E2，mode == "fuse"）----
+        # 放在 classifier 之后创建：mode != "fuse" 时一行都不多，旧 checkpoint 的键集合
+        # 与随机初始化顺序都不受影响（E1 与改动前逐字节一致）
+        self.geo_cfg = resolve_geometry_config(geometry)
+        self.geometry = None
+        self.geo_fusion = None
+        if self.geo_cfg["mode"] == "fuse":
+            self.geometry = build_geometry_encoder(self.geo_cfg)
+            # 零初始化：第 0 步的输出去与 E1（无几何支线）逐元素相同，等价于以 E1 权重热启动
+            self.geo_fusion = nn.Linear(self.geometry.out_dim, encoder_dim)
+            nn.init.zeros_(self.geo_fusion.weight)
+            nn.init.zeros_(self.geo_fusion.bias)
+            #: 几何量的评估期诊断开关（取值见 ``img_geo_model.GEO_MODES``）；训练时恒为 ``"gt"``。
+            #: 只在真有几何支线时才定义——E1 的 ckpt 里不应该出现这个概念
+            self.geo_mode = "gt"
+        elif self.geo_cfg["mode"] == "only":
+            raise ValueError(
+                "ImageMaskMultiheadClassifier 不支持 model.geometry.mode == \"only\"："
+                "只用几何量请用 src.models.img_geo_model.GeometryOnlyClassifier"
+            )
+
+    def forward(self, image, classification_task=None, geometry=None):
         """前向：切分通道 → 逐帧编码 → 时序聚合 → 门控 4 头分类。
 
         Args:
@@ -181,6 +219,9 @@ class ImageMaskMultiheadClassifier(nn.Module):
                 前 3 通道是灰度图（与 baseline 逐元素相同），后 `mask_channels` 通道是
                 `data/USCAnnot16Loader.py` 拼好的器官 one-hot。
             classification_task: 覆盖构造时的任务（"" = 四头多任务），与 baseline 同义。
+            geometry: `[B, T, 48]`（或 `[B, 48]`）的逐帧几何量，由数据层在
+                `model.geometry.mode != "none"` 时提供。`mode == "fuse"` 时必填；
+                `mode == "none"` 时即使传了也不会被使用。
 
         Returns:
             `{"logits": dict|Tensor, "pooled_embedding": [B, D]}`，与
@@ -188,11 +229,13 @@ class ImageMaskMultiheadClassifier(nn.Module):
 
         Raises:
             ValueError: 张量通道数不等于 `3 + mask_channels` 时抛出；静默截断会悄悄丢掉
-                mask 或把 mask 当成灰度图。
+                mask 或把 mask 当成灰度图。`mode == "fuse"` 而 `geometry is None` 时也抛出
+                ——那意味着 config 与数据层不一致，继续跑下去会得到一个「几何支线恒为 0」
+                的模型，指标看着正常却没有融合。
 
         Note:
-            `mask_mode` 只在这里生效：`"zero"` / `"shuffle"` 是评估期的诊断手段，
-            用来量化模型对 mask 通道的依赖程度，训练时恒为 `"gt"`。
+            `mask_mode` / `geo_mode` 只在这里生效：`"zero"` / `"shuffle"` 是评估期的诊断手段，
+            用来量化模型对该模态的依赖程度，训练时恒为 `"gt"`。
         """
         if image.dim() == 4:
             image = image.unsqueeze(1)   # [B, C, H, W] -> [B, 1, C, H, W]
@@ -221,6 +264,17 @@ class ImageMaskMultiheadClassifier(nn.Module):
         )
         feats = self.norm(feats).reshape(batch, frames, -1)
         pooled = self.temporal(feats)   # 时序聚合（中心帧读出）
+
+        # 几何支线（E2）：几何向量过零初始化投影后**残差相加**，形状与 pooled 一致。
+        # 第 0 步 geo_fusion 权重全 0，所以输出与 E1 逐元素相同（等价于以 E1 权重热启动）
+        if self.geometry is not None:
+            if geometry is None:
+                raise ValueError(
+                    "model.geometry.mode == \"fuse\" 需要 batch['geometry']；"
+                    "请检查 model.geometry.mode 与 data.train_mask / data.eval_mask 是否一致"
+                )
+            geo_vec = self.geometry(apply_geo_mode(geometry, self.geo_mode))
+            pooled = pooled + self.geo_fusion(geo_vec)
 
         active_task = (
             self.classification_task

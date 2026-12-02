@@ -14,8 +14,20 @@ mask**，所以它是 **oracle 上界，不可部署**（推理期没有 mask �
 训练循环、GroupKFold、验证集固定种子打乱、F1 选模、OneCycleLR 与 checkpoint 字段全部与
 `train_img_baseline.py` 一致，目的是让 oracle 结果能和控制实验逐项对照。
 
-用法（本机仅做小规模冒烟，全量训练交给 HPC）：
-    python train_img_mask.py --config configs/img_mask_oracle_ResNet50.yaml
+几何量（``model.geometry.mode``）由本脚本统一训练，三个取值的语义：
+- ``"none"``（E1）：行为与改动前逐字节一致（不建几何模块、batch 无 ``geometry`` 键）；
+- ``"only"``（G0）：模型换成 :class:`src.models.img_geo_model.GeometryOnlyClassifier`，
+  训练/验证走本文件的 ``train_one_epoch_geo`` / ``evaluate_geo``（多传 ``geometry``）；
+- ``"fuse"``（E2）：沿用 :class:`ImageMaskMultiheadClassifier`，但它内部多了一路
+  **零初始化**的几何支线（图像/mask 主干 + 几何向量残差相加），同样走几何版循环。
+
+三种模式共用同一条数据层（``data/splits.py`` 按 mode 决定是否返回 ``geometry``），因此
+loader 与训练/选模/日志口径完全一致，差别只在模型与是否多传一个键。
+
+用法（本机仅做小规模冒烟，全量交给 HPC）：
+    python train_img_mask.py --config configs/img_mask_oracle_ResNet50.yaml   # E1
+    python train_img_mask.py --config configs/img_geo_only_ResNet50.yaml     # G0
+    python train_img_mask.py --config configs/img_mask_geo_fuse_ResNet50.yaml # E2
 """
 
 import argparse
@@ -24,20 +36,29 @@ from pathlib import Path
 import yaml
 import torch
 from torch.optim import AdamW
+from tqdm import tqdm
 
 from data.splits import make_train_test_split, create_dataloader, resolve_mask_flags
+from src.eval.f1 import (
+    collect_predictions_for_f1,
+    finalize_f1_scores,
+    new_f1_buffers,
+)
+from src.models.img_geo_model import GeometryOnlyClassifier, resolve_geometry_config
 from src.models.img_mask_model import ImageMaskMultiheadClassifier
 from utils.logger import TrainingLogger
 from utils.model_params import log_model_params
 
-# 训练辅助函数全部来自 img baseline：改造为 mask 输入不改变优化/选模/日志口径，
-# 这样 E0（baseline）与 E1（oracle）只在「输入是否带 mask」上有差别
+# 训练辅助函数全部来自 img baseline：改造为 mask / 几何输入不改变优化/选模/日志口径，
+# 这样 E0（baseline）/ E1（oracle）/ G0 / E2 之间只在「输入与模型」上有差别
 from train_img_baseline import (
     build_loss_from_config,
+    compute_accuracy,
     evaluate,
     get_bce_pos_weight,
     get_class_weights,
     get_fold_indices,
+    move_labels_to_device,
     resolve_model_params,
     resolve_train_folds,
     set_seed,
@@ -48,34 +69,48 @@ from train_img_baseline import (
 #: `PIPELINE_NAME` 写进日志，便于在 HPC 日志里区分本流水线与 img baseline
 PIPELINE_NAME = "img_mask"
 
+#: 逐头 loss 的键，与 baseline 的训练/验证循环保持一致（日志与 metrics.jsonl 靠它对齐）
+_TASK_LOSS_KEYS = ("loss_manner", "loss_place", "loss_voicing", "loss_vowel_backness")
+
 
 def resolve_mask_model_params(config, classification_task: str) -> dict:
-    """在 baseline 的模型实参上补 `mask_channels`，供日志与构造共用。
+    """在 baseline 的模型实参上补 `mask_channels` 与几何量配置，供日志与构造共用。
 
     Args:
-        config: 完整训练配置；读取 `model.image_encoder.mask_channels`。
+        config: 完整训练配置；读取 `model.image_encoder.mask_channels` 与 `model.geometry`。
         classification_task: "" 表示四头多任务，否则为单个头名。
 
     Returns:
-        dict，键名与 `ImageMaskMultiheadClassifier.__init__` 的形参名一致；多余的 ViT 专用键
-        （`patch_size` 等）会被模型用 `**_` 吸收，不会被使用。
+        dict，键名与 `ImageMaskMultiheadClassifier` / `GeometryOnlyClassifier` 的形参名一致；
+        几何量的解析结果（含 `mode`）放在 `geometry` 键下。多余的 ViT 专用键（`patch_size` 等）
+        会被模型用 `**_` 吸收，不会被使用。
+
+    Raises:
+        ValueError: `model.geometry` 的 `mode` 或结构参数非法时抛出
+            （见 :func:`src.models.img_geo_model.resolve_geometry_config`）。
 
     Note:
         复用 `train_img_baseline.resolve_model_params` 是为了保证「日志里记录的取值 == 模型真正
-        收到的取值」这一约定在两条流水线上同源，避免出现只在 mask 版本里漂移的默认值。
+        收到的取值」这一约定在各条流水线上同源，避免出现只在 mask 版本里漂移的默认值。
+        `geometry` 始终放在返回字典里（即使 `mode == "none"`）：`ImageMaskMultiheadClassifier`
+        用 `**_` 吸收它，而日志里能看出「本 run 用哪个几何模式」。
     """
     params = resolve_model_params(config, classification_task)
     img_cfg = config.get("model", {}).get("image_encoder", {})
     params["mask_channels"] = int(img_cfg.get("mask_channels", 4))
+    params["geometry"] = resolve_geometry_config(
+        (config.get("model") or {}).get("geometry")
+    )
     return params
 
 
 def build_optimizer(model, config, logger=None):
-    """按参数前缀分组构建 AdamW，比 baseline 多一个 `image_mask` 组。
+    """按参数前缀分组构建 AdamW，比 baseline 多 `image_mask` 与 `geometry` 两组。
 
     Args:
-        model: 待优化的 `ImageMaskMultiheadClassifier`。
-        config: 完整配置；读 `train.lr_image_mask` / `lr_image_encoder` /
+        model: 待优化的 `ImageMaskMultiheadClassifier`（E1/E2）或
+            `GeometryOnlyClassifier`（G0）。
+        config: 完整配置；读 `train.lr_image_mask` / `lr_geometry` / `lr_image_encoder` /
             `lr_image_temporal` / `lr_classifier` / `weight_decay`。
         logger: 可选日志器，用于输出每组参数数量与超参。
 
@@ -89,6 +124,10 @@ def build_optimizer(model, config, logger=None):
         `mask_conv` 的权重是零初始化的，必须从「分类头量级」的学习率开始学，因此单独成组放在
         最前面判断——它的名字以 `image_encoder.` 开头，前缀判断顺序错了会被并进编码器组，
         跟着编码器的较小学习率一起慢慢长起来。
+
+        几何组（`geometry.*` = 几何编码器，`geo_fusion.*` = E2 的零初始化残差投影）同样单独成
+        组，学习率 `train.lr_geometry`（缺省等于 `lr_classifier`）。G0 没有图像编码器与
+        `mask_conv`，那几个组自然为空，不会出现在优化器里。
     """
     train_cfg = config.get("train", {})
     encoder_lr = float(train_cfg.get("lr_image_encoder", 1e-4))
@@ -96,11 +135,13 @@ def build_optimizer(model, config, logger=None):
     classifier_lr = float(train_cfg.get("lr_classifier", 1e-4))
     # mask 权重从零开始学，默认取分类头量级；配置里没写时与 lr_classifier 对齐
     mask_lr = float(train_cfg.get("lr_image_mask", classifier_lr))
+    # 几何模块同样是从头学的（geo_fusion 还是零初始化），默认取分类头量级
+    geometry_lr = float(train_cfg.get("lr_geometry", classifier_lr))
     weight_decay = float(train_cfg.get("weight_decay", 0.0))
 
     buckets = {
         f"{group}_{decay}": []
-        for group in ("image_mask", "image_encoder", "image_temporal", "classifier")
+        for group in ("image_mask", "geometry", "image_encoder", "image_temporal", "classifier")
         for decay in ("decay", "no_decay")
     }
 
@@ -111,6 +152,8 @@ def build_optimizer(model, config, logger=None):
         is_no_decay = _is_no_decay_param(name)
         if name.startswith("image_encoder.mask_conv."):
             group = "image_mask"
+        elif name.startswith(("geometry.", "geo_fusion.")):
+            group = "geometry"
         elif name.startswith("image_encoder."):
             group = "image_encoder"
         elif name.startswith("temporal."):
@@ -126,6 +169,8 @@ def build_optimizer(model, config, logger=None):
     group_specs = [
         ("image_mask_decay", mask_lr, weight_decay),
         ("image_mask_no_decay", mask_lr, 0.0),
+        ("geometry_decay", geometry_lr, weight_decay),
+        ("geometry_no_decay", geometry_lr, 0.0),
         ("image_encoder_decay", encoder_lr, weight_decay),
         ("image_encoder_no_decay", encoder_lr, 0.0),
         ("image_temporal_decay", temporal_lr, weight_decay),
@@ -184,12 +229,200 @@ def _is_no_decay_param(name: str) -> bool:
     return any(keyword in name_lower for keyword in no_decay_keywords)
 
 
+def _geometry_on_device(batch, device):
+    """把 batch 里的几何量搬到目标设备。
+
+    Args:
+        batch: 数据层产出的 batch 字典；需要键 ``geometry``（数据层在
+            ``model.geometry.mode != "none"`` 时才会放进去）。
+        device: 目标设备。
+
+    Returns:
+        ``[B, T, 48]`` 的 float32 张量。
+
+    Raises:
+        KeyError: batch 里没有 ``geometry`` 时抛出（意味着 config 的 mode 与数据层不一致）。
+
+    Note:
+        单独抽成一行函数只是为了在两份循环里共用同一处 KeyError 语义：缺键不应该退化成
+        「不传几何量、模型自己报错」，而是在取数据的这一步就能看出是配置错位。
+    """
+    return batch["geometry"].to(device, non_blocking=True)
+
+
+def train_one_epoch_geo(model, loader, criterion, optimizer, scheduler, device,
+                       classification_task="", grad_clip=0.5):
+    """一个 epoch 的训练循环：与 baseline 的 ``train_one_epoch`` 逐行对齐，只多传 ``geometry``。
+
+    Args:
+        model: :class:`src.models.img_geo_model.GeometryOnlyClassifier`（G0）或带几何支线的
+            :class:`ImageMaskMultiheadClassifier`（E2）。
+        loader: 训练 DataLoader；``model.geometry.mode != "none"`` 时 batch 带 ``geometry`` 键。
+        criterion: :class:`BuildLoss` 实例；``visual_flat`` 仍传 ``pooled_embedding``。
+        optimizer: :func:`build_optimizer` 建出的优化器。
+        scheduler: OneCycleLR；每步调用一次。
+        device: 训练设备。
+        classification_task: ``""`` 表示四头多任务，否则为单任务名。
+        grad_clip: 梯度裁剪的 max_norm；``None`` 或非正数表示不裁剪。
+
+    Returns:
+        ``{"loss", "cls_loss", "acc", 逐头 loss}``，统计口径（按样本数加权）与 baseline 相同。
+
+    Note:
+        刻意另开一份而不是给 baseline 的循环加开关：baseline 的循环是 `AGENTS.md` 明确允许
+        复用的共享组件，改它会把几何量这个 oracle 概念渗到图像基线与 kd 两条流水线里。
+        代价是两份循环需要手工保持同步——`_tmp_verify/test_img_geo.py` 的 T7 拿同一个假模型
+        对比两边的 loss / acc / macro-F1。
+    """
+    model.train()
+    total_loss = 0.0
+    total_cls_loss = 0.0
+    total_task_loss = {k: 0.0 for k in _TASK_LOSS_KEYS}
+    total_acc = {"mean": 0.0}
+    n = 0
+
+    for batch in tqdm(loader, desc="train", leave=False):
+        image = batch["image"].to(device, non_blocking=True)
+        geometry = _geometry_on_device(batch, device)
+        labels = move_labels_to_device(batch["labels"], device)
+
+        optimizer.zero_grad(set_to_none=True)
+
+        outputs = model(image, classification_task=classification_task, geometry=geometry)
+        logits = outputs["logits"]
+
+        loss_dict = criterion(
+            logits=logits,
+            labels=labels,
+            visual_flat=outputs.get("pooled_embedding"),
+            audio_flat=None,
+            classification_task=classification_task,
+        )
+        loss = loss_dict["loss"]
+        loss.backward()
+
+        if grad_clip is not None and grad_clip > 0:
+            params_to_clip = [
+                p
+                for group in optimizer.param_groups
+                for p in group["params"]
+                if p.grad is not None
+            ]
+            torch.nn.utils.clip_grad_norm_(params_to_clip, max_norm=grad_clip)
+
+        optimizer.step()
+        if scheduler is not None:
+            scheduler.step()
+
+        bs = image.size(0)
+        total_loss += loss.item() * bs
+        total_cls_loss += loss_dict.get("cls_loss", torch.tensor(0.0)).item() * bs
+        for k in _TASK_LOSS_KEYS:
+            if k in loss_dict:
+                total_task_loss[k] += loss_dict[k].item() * bs
+        batch_acc = compute_accuracy(logits, labels, classification_task)
+        for k in batch_acc:
+            total_acc.setdefault(k, 0.0)
+            total_acc[k] += batch_acc[k] * bs
+        n += bs
+
+    result = {
+        "loss": total_loss / n,
+        "cls_loss": total_cls_loss / n,
+        "acc": {k: v / n for k, v in total_acc.items()},
+    }
+    result.update({k: v / n for k, v in total_task_loss.items()})
+    return result
+
+
+@torch.no_grad()
+def evaluate_geo(model, loader, criterion, device, classification_task="", name="val"):
+    """验证循环：与 baseline 的 ``evaluate`` 逐行对齐，只多传 ``geometry``。
+
+    Args:
+        model: 带几何输入的模型（同 :func:`train_one_epoch_geo`）。
+        loader: 验证 DataLoader（``train=False``，已按 fold 固定种子全局打乱）。
+        criterion: :class:`BuildLoss` 实例。
+        device: 推理设备。
+        classification_task: ``""`` 表示四头多任务，否则为单任务名。
+        name: tqdm 进度条前缀。
+
+    Returns:
+        ``{"loss", "cls_loss", "acc", "f1", 逐头 loss}``；``f1`` 为
+        ``{<task>: macro_f1, "mean": 四头未加权平均}``，与 baseline 同口径，可直接用于选模。
+
+    Note:
+        本函数内部切到 ``eval()``，不负责切回训练态（与 baseline 一致）。F1 必须整集累积后
+        算一次（:func:`src.eval.f1.collect_predictions_for_f1`），逐 batch 平均会给出不同的值。
+    """
+    model.eval()
+    total_loss = 0.0
+    total_cls_loss = 0.0
+    total_task_loss = {k: 0.0 for k in _TASK_LOSS_KEYS}
+    total_acc = {"mean": 0.0}
+    f1_buffers = new_f1_buffers()
+    n = 0
+
+    for batch in tqdm(loader, desc=name, leave=False):
+        image = batch["image"].to(device, non_blocking=True)
+        geometry = _geometry_on_device(batch, device)
+        labels = move_labels_to_device(batch["labels"], device)
+
+        outputs = model(image, classification_task=classification_task, geometry=geometry)
+        logits = outputs["logits"]
+
+        loss_dict = criterion(
+            logits=logits,
+            labels=labels,
+            visual_flat=outputs.get("pooled_embedding"),
+            audio_flat=None,
+            classification_task=classification_task,
+        )
+        loss = loss_dict["loss"]
+
+        bs = image.size(0)
+        total_loss += loss.item() * bs
+        total_cls_loss += loss_dict.get("cls_loss", torch.tensor(0.0)).item() * bs
+        for k in _TASK_LOSS_KEYS:
+            if k in loss_dict:
+                total_task_loss[k] += loss_dict[k].item() * bs
+        batch_acc = compute_accuracy(logits, labels, classification_task)
+        for k in batch_acc:
+            total_acc.setdefault(k, 0.0)
+            total_acc[k] += batch_acc[k] * bs
+        collect_predictions_for_f1(logits, labels, classification_task, f1_buffers)
+        n += bs
+
+    result = {
+        "loss": total_loss / n,
+        "cls_loss": total_cls_loss / n,
+        "acc": {k: v / n for k, v in total_acc.items()},
+        "f1": finalize_f1_scores(f1_buffers, classification_task),
+    }
+    result.update({k: v / n for k, v in total_task_loss.items()})
+    return result
+
+
+def _geometry_norm(model) -> float:
+    """返回几何编码器第一层卷积权的范数，作为「几何模块真的在学」的最小可观察证据。
+
+    Args:
+        model: 带几何输入的模型；要求存在 ``geometry.conv[0].conv``（only 与 fuse 同名）。
+
+    Returns:
+        float：该层权重矩阵的 L2 范数。
+
+    Note:
+        只取第一层卷积而不是整条支线，是为了看图时能区分「输入层在动」与「只有分类头在动」。
+    """
+    return float(model.geometry.conv[0].conv.weight.norm().item())
+
+
 def main():
     """训练入口：解析 `--config` 指定的 YAML 并执行完整交叉验证流程。
 
     副作用：在 `paths.checkpoint_dir` 写 `best_model*.pt`，在 `paths.log_dir` 下创建运行目录
-    （同名目录已存在会被删除重建，见 `utils/logger.py`）。
-    """
+    （同名目录已存在会被删除重建，见 `utils/logger.py`）。"""
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=str, default="configs/img_mask_oracle_ResNet50.yaml")
     args = parser.parse_args()
@@ -227,6 +460,10 @@ def main():
         )
 
     model_params = resolve_mask_model_params(config, classification_task)
+    geometry_cfg = model_params["geometry"]
+    geometry_mode = geometry_cfg["mode"]
+    # 几何量由 mask 推出，且模型每步都要多传一个 ``geometry`` 键：用同一个开关控制循环与模型
+    use_geometry = geometry_mode != "none"
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # ---- logger ----
@@ -250,6 +487,16 @@ def main():
         f"mask_channels={model_params['mask_channels']}、"
         f"lr_image_mask={train_cfg.get('lr_image_mask', train_cfg.get('lr_classifier'))}"
     )
+    if use_geometry:
+        logger.info(
+            f"几何量：mode={geometry_mode}、feature_dim={geometry_cfg['feature_dim']}"
+            f"（dist_topk={geometry_cfg['dist_topk']}, velocity={geometry_cfg['velocity']}, "
+            f"smooth_kernel={list(geometry_cfg['smooth_kernel'])}）、"
+            f"hidden_dim={geometry_cfg['hidden_dim']}、"
+            f"lr_geometry={train_cfg.get('lr_geometry', train_cfg.get('lr_classifier'))}"
+        )
+    else:
+        logger.info("几何量：关闭（model.geometry.mode=none，batch 与模型结构与旧版一致）")
 
     n_splits = data_cfg.get("n_splits", 5)
     train_folds = resolve_train_folds(data_cfg, n_splits)
@@ -262,6 +509,11 @@ def main():
         f"Image encoder: {model_params['model_name']}, "
         f"freeze_layers: {model_params['freeze_layers']}"
     )
+    if geometry_mode == "only":
+        # G0 不构建 ResNet，上面两行只是把 config 里写的值留个记录
+        logger.info("G0：不构建图像编码器与 mask_conv，只吃数据层算好的几何量（[T, 48]）")
+    elif geometry_mode == "fuse":
+        logger.info("E2：图像/mask 主干 + 零初始化几何支线（残差相加到池化特征）")
     logger.info(f"Temporal encoder: {model_params['temporal_type']}")
     logger.info(f"Classification task: {classification_task or 'multi-task'}")
     logger.info("Checkpoint select metric: val F1 mean（四头 macro-F1 的未加权平均）")
@@ -272,7 +524,11 @@ def main():
     else:
         logger.info(f"train_fold: 只跑折 {sorted(train_folds)}（共 {n_splits} 折）")
 
-    log_model_params(logger, "ImageMaskMultiheadClassifier", model_params)
+    log_model_params(
+        logger,
+        "GeometryOnlyClassifier" if geometry_mode == "only" else "ImageMaskMultiheadClassifier",
+        model_params,
+    )
 
     global_best_f1 = float("-inf")
     global_best_ckpt_path = None
@@ -297,7 +553,10 @@ def main():
         )
 
         # ---- model ----
-        model = ImageMaskMultiheadClassifier(**model_params).to(device)
+        if geometry_mode == "only":
+            model = GeometryOnlyClassifier(**model_params).to(device)
+        else:
+            model = ImageMaskMultiheadClassifier(**model_params).to(device)
 
         # ---- loss & optimizer & scheduler ----
         class_weights = get_class_weights(train_df, config)
@@ -324,10 +583,17 @@ def main():
 
         # ---- training loop ----
         for epoch in range(num_epochs):
-            train_log = train_one_epoch(
-                model, train_loader, criterion, optimizer, scheduler, device,
-                classification_task=classification_task, grad_clip=grad_clip,
-            )
+            # 几何输入需要多传一个键：走本文件的对齐副本（mode=only/fuse）
+            if use_geometry:
+                train_log = train_one_epoch_geo(
+                    model, train_loader, criterion, optimizer, scheduler, device,
+                    classification_task=classification_task, grad_clip=grad_clip,
+                )
+            else:
+                train_log = train_one_epoch(
+                    model, train_loader, criterion, optimizer, scheduler, device,
+                    classification_task=classification_task, grad_clip=grad_clip,
+                )
 
             _lr_lookup = {
                 group["name"]: group["lr"]
@@ -363,10 +629,16 @@ def main():
             )
 
             if epoch % 5 == 0 or epoch == num_epochs - 1:
-                val_log = evaluate(
-                    model, val_loader, criterion, device,
-                    classification_task=classification_task, name="val",
-                )
+                if use_geometry:
+                    val_log = evaluate_geo(
+                        model, val_loader, criterion, device,
+                        classification_task=classification_task, name="val",
+                    )
+                else:
+                    val_log = evaluate(
+                        model, val_loader, criterion, device,
+                        classification_task=classification_task, name="val",
+                    )
 
                 logger.log_metrics(
                     fold_id=fold_id,
@@ -399,9 +671,18 @@ def main():
                     f"vowel_backness={f1.get('vowel_backness', 0.0):.4f})"
                 )
 
-                # mask_conv 是否真的在学：范数增长是可观察的最小证据
-                mask_norm = float(model.image_encoder.mask_conv.weight.norm().item())
-                log_msg += f" | mask_conv |W|={mask_norm:.4f}"
+                # 把「新模块是否真的在学」记进日志：范数增长是可观察的最小证据。
+                # G0 没有 image_encoder / mask_conv，这条日志必须按 mode 分支，否则第一次
+                # 验证就拿不到属性而崩掉
+                if geometry_mode == "only":
+                    log_msg += f" | geo_conv1 |W|={_geometry_norm(model):.4f}"
+                else:
+                    mask_norm = float(model.image_encoder.mask_conv.weight.norm().item())
+                    log_msg += f" | mask_conv |W|={mask_norm:.4f}"
+                    if geometry_mode == "fuse":
+                        # E2 的关键量：零初始化的残差投影到底有没有长起来
+                        fusion_norm = float(model.geo_fusion.weight.norm().item())
+                        log_msg += f" | geo_fusion |W|={fusion_norm:.4f} | geo_conv1 |W|={_geometry_norm(model):.4f}"
 
                 logger.info(log_msg)
 

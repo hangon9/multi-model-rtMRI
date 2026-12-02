@@ -1,19 +1,21 @@
-"""img_geo 流水线（纯几何量）的本地验证（假数据、CPU、秒级）。
+"""几何量（G0 / E2）的本地验证（假数据、CPU、分钟级）。
 
-覆盖 `docs/plans/img_mask_geometry_plan.md` 第 7 节的测试 1–4（几何量本身），以及 img_geo
-能跑起来所必需的最小守门测试：
+覆盖 `docs/plans/img_mask_geometry_plan.md` 第 7 节的测试 1–4（几何量本身），以及三个
+``model.geometry.mode`` 取值能跑起来所必需的最小守门测试：
 
 - T1 合成 mask 上的质心 / 面积 / 接触时 gap（``dist_topk=1`` 时为 0），并核对
   ``feature_organs()`` 的列顺序与 ``frame_geometry`` 的拼接顺序一致；
 - T2 二次序列的差分：内部中心差分、两端单侧差分、平滑核不改变线性段的斜率；
 - T3 缺器官 / 整窗缺失：无 NaN、不造出假速度，速度在缺失帧上仍是真实斜率；
 - T4 ``window_frames=11`` 时几何量确实来自 11 个不同帧，且与图像窗口帧号一一对应；
-- T5 配置解析的失败语义（``enabled`` 必须是布尔值、``velocity`` 改维数、
+- T5 配置解析的失败语义（``mode: off`` 被 YAML 解析成布尔、``velocity`` 改维数、
   ``hidden_dim`` 不能被头数整除）；
-- T6 img_geo 模型：结构 / 梯度 / 优化器分组 / ``geo_mode`` 诊断开关 / 小批量过拟合 +
-  checkpoint 存取 + ``run_inference`` 冒烟（模型族判为 ``image_geo``）；
+- T6 G0（``mode: "only"``）：结构 / 梯度 / 优化器分组 / ``geo_mode`` 诊断开关 /
+  小批量过拟合 + checkpoint 存取 + ``run_inference`` 冒烟（模型族 ``image_geo``）；
 - T7 几何版训练循环与 baseline 循环在「几何量被忽略」的假模型上给出相同的 loss 与指标
-  （两份循环是手工同步的，这是唯一的守门测试）。
+  （两份循环是手工同步的，这是唯一的守门测试）；
+- T8 E2（``mode: "fuse"``）：第 0 步与 E1 逐元素等价、梯度链路、缺几何量报错、
+  误用模型类报错，以及端到端 ``run_inference``（族 ``image_mask``）。
 
 用法::
 
@@ -42,7 +44,7 @@ from data.mask_geometry import (  # noqa: E402
     frame_geometry,
     geometry_feature_dim,
     resolve_feature_cfg,
-    resolve_geometry_enabled,
+    resolve_geometry_mode,
     window_geometry,
 )
 from data.USCAnnot16Loader import USCAnnot16Dataset  # noqa: E402
@@ -51,13 +53,14 @@ from src.models.classifier import ClassificationHead  # noqa: E402
 from src.models.img_geo_model import (  # noqa: E402
     GeometryEncoder,
     GeometryOnlyClassifier,
-    resolve_geo_model_params,
     resolve_geometry_config,
 )
+from src.models.img_mask_model import ImageMaskMultiheadClassifier  # noqa: E402
 from train_img_baseline import NUM_CLASSES, evaluate, train_one_epoch  # noqa: E402
-from train_img_geo import (  # noqa: E402
+from train_img_mask import (  # noqa: E402
     build_optimizer,
     evaluate_geo,
+    resolve_mask_model_params,
     train_one_epoch_geo,
 )
 
@@ -321,7 +324,7 @@ def _build_fake_annot16(root: Path) -> Path:
 
 
 def _make_config(root: Path, window_frames: int = 11, geometry: dict | None = None) -> dict:
-    """构造最小的 img_geo 配置（CPU、无预训练权重、84×84 输入）。"""
+    """构造最小的 img_mask 配置（默认 ``mode: only``；CPU、无预训练权重、84×84 输入）。"""
     config = {
         "experiment_name": "img_geo_only",
         "data": {
@@ -342,7 +345,7 @@ def _make_config(root: Path, window_frames: int = 11, geometry: dict | None = No
         },
         "model": {
             "geometry": geometry if geometry is not None else {
-                "enabled": True,
+                "mode": "only",
                 "dist_topk": 5,
                 "velocity": True,
                 "hidden_dim": 16,          # 小模型：CPU 上秒级
@@ -440,19 +443,25 @@ def test_window_alignment(csv_path: Path, root: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def test_config_guards() -> None:
-    """非法 enabled / 维数 / 头数必须响亮失败，而不是静默退化。"""
-    # enabled 必须是布尔值：字符串 / 数字都报错（避免 truthy 误判）
-    for bad in ("true", 1, 0):
+    """非法 mode / 维数 / 头数必须响亮失败，而不是静默退化。"""
+    # YAML 的 off/on 会解析成布尔值：必须报错，不能当成 "none"
+    for bad in (False, True):
         try:
-            resolve_geometry_enabled({"enabled": bad})
+            resolve_geometry_mode({"mode": bad})
         except ValueError as exc:
             assert "布尔" in str(exc), f"错误信息应提示布尔值：{exc}"
         else:
-            raise AssertionError(f"enabled={bad!r} 必须抛 ValueError")
+            raise AssertionError(f"mode={bad!r} 必须抛 ValueError")
 
-    assert resolve_geometry_enabled(None) is False, "缺省应为 False"
-    assert resolve_geometry_enabled({"enabled": False}) is False
-    assert resolve_geometry_enabled({"enabled": True}) is True
+    assert resolve_geometry_mode(None) == "none", "缺省应为 none"
+    assert resolve_geometry_mode({"mode": " ONLY "}) == "only", "应容忍大小写与空白"
+    assert resolve_geometry_mode({"mode": "fuse"}) == "fuse"
+    try:
+        resolve_geometry_mode({"mode": "fuse_later"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("未知 mode 必须报错")
 
     # velocity 改维数：48 ↔ 26
     assert geometry_feature_dim(True) == 48 and geometry_feature_dim(False) == 26
@@ -469,7 +478,7 @@ def test_config_guards() -> None:
 
     # hidden_dim 不能被 conformer_heads 整除时 ConformerEncoder 会 assert，这里要提前报错
     try:
-        resolve_geometry_config({"enabled": True, "hidden_dim": 30, "conformer_heads": 4})
+        resolve_geometry_config({"mode": "only", "hidden_dim": 30, "conformer_heads": 4})
     except ValueError as exc:
         assert "整除" in str(exc), f"错误信息应提示整除：{exc}"
     else:
@@ -482,7 +491,7 @@ def test_config_guards() -> None:
         pass
     else:
         raise AssertionError("feature_dim=40 必须抛 ValueError")
-    print("[PASS] T5 配置护栏：enabled 类型 / 平滑核 / 整除 / 维数")
+    print("[PASS] T5 配置护栏：布尔 mode / 未知 mode / 平滑核 / 整除 / 维数")
 
 
 # ---------------------------------------------------------------------------
@@ -490,15 +499,15 @@ def test_config_guards() -> None:
 # ---------------------------------------------------------------------------
 
 def _g0_config(root: Path) -> dict:
-    """img_geo 的小配置：16 维隐藏层、4 头、无 dropout（CPU 秒级、结果可复现）。"""
+    """G0（mode: only）的小配置：16 维隐藏层、4 头、无 dropout（CPU 秒级、可复现）。"""
     return _make_config(root)
 
 
 def test_g0_model_structure(csv_path: Path, root: Path) -> None:
-    """img_geo：参数量级、梯度、优化器分组、dropout/BN 语义与 ``geo_mode`` 开关。"""
+    """G0：参数量级、梯度、优化器分组、dropout/BN 语义与 ``geo_mode`` 开关。"""
     config = _g0_config(root)
-    params = resolve_geo_model_params(config, "", NUM_CLASSES[""])
-    assert params["geometry"]["enabled"] is True, "geometry 配置没有透传进模型实参"
+    params = resolve_mask_model_params(config, "")
+    assert params["geometry"]["mode"] == "only", "geometry 配置没有透传进模型实参"
     model = GeometryOnlyClassifier(**params)
 
     # 小模型的参数量级（hidden_dim=16 时约 1 万）：异常变大说明误建了 ResNet
@@ -583,14 +592,14 @@ def test_g0_model_structure(csv_path: Path, root: Path) -> None:
     with torch.no_grad():
         single = model(geometry=geometry[:, 5])["pooled_embedding"]
     assert single.shape == (4, model.geometry.out_dim), f"单帧输出形状不对：{single.shape}"
-    print("[PASS] T6a img_geo 结构 / 梯度 / 优化器分组 / geo_mode / 单帧输入")
+    print("[PASS] T6a G0 结构 / 梯度 / 优化器分组 / geo_mode / 单帧输入")
 
 
 def test_g0_overfit_and_ckpt(root: Path) -> None:
-    """img_geo 小批量过拟合 + checkpoint 存取：loss 真在降，权重能原样加载。"""
+    """G0 小批量过拟合 + checkpoint 存取：loss 真在降，权重能原样加载。"""
     torch.manual_seed(0)
     config = _g0_config(root)
-    params = resolve_geo_model_params(config, "", NUM_CLASSES[""])
+    params = resolve_mask_model_params(config, "")
     model = GeometryOnlyClassifier(**params)
 
     # 固定一批随机几何量 + 固定标签：目标是让它背下来（过拟合是「能学」的最小证据）
@@ -628,15 +637,15 @@ def test_g0_overfit_and_ckpt(root: Path) -> None:
     with torch.no_grad():
         after = reloaded(geometry=geometry)["pooled_embedding"]
     assert torch.allclose(before, after, atol=1e-6), "checkpoint 存取后输出不一致"
-    print(f"[PASS] T6b img_geo 过拟合：loss {losses[0]:.3f} → {losses[-1]:.3f}，ckpt 往返一致")
+    print(f"[PASS] T6b G0 过拟合：loss {losses[0]:.3f} → {losses[-1]:.3f}，ckpt 往返一致")
 
 
 def test_g0_run_inference(csv_path: Path, root: Path) -> None:
-    """img_geo 走完整 run_inference：模型族判为 image_geo、geo_mode 写进 meta。"""
+    """G0 走完整 run_inference：模型族判为 image_geo、geo_mode 写进 meta。"""
     import pandas as pd
 
     config = _g0_config(root)
-    params = resolve_geo_model_params(config, "", NUM_CLASSES[""])
+    params = resolve_mask_model_params(config, "")
     model = GeometryOnlyClassifier(**params)
     ckpt_path = root / "best_model.pt"
     torch.save(
@@ -680,12 +689,142 @@ def test_g0_run_inference(csv_path: Path, root: Path) -> None:
         pass
     else:
         raise AssertionError("非法 geo_mode 必须抛 ValueError")
-    print("[PASS] T6c img_geo 端到端 run_inference：gt / zero 两条路径 + 非法取值报错")
+    print("[PASS] T6c G0 端到端 run_inference：gt / zero 两条路径 + 非法取值报错")
 
 
 # ---------------------------------------------------------------------------
 # T7：几何版循环 vs baseline 循环
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# T8：E2（mode: "fuse"）的语义
+# ---------------------------------------------------------------------------
+
+def _fuse_geometry_cfg() -> dict:
+    """E2 的小几何配置：16 维编码器、零 dropout、默认 top-k / 速度。"""
+    return {"mode": "fuse", "hidden_dim": 16, "conformer_heads": 4, "dropout": 0.0}
+
+
+def test_fuse_semantics() -> None:
+    """E2：零初始化支线使第 0 步等于 E1；梯度能流到几何模块；mode=none 不建几何参数。"""
+    base = dict(
+        num_classes=18, mask_channels=4, clf_hidden_dim=8, dropout=0.0,
+        classification_task="", model_name="ResNet50", pretrained=False,
+        freeze_layers=0, temporal_type="none",
+    )
+    e1 = ImageMaskMultiheadClassifier(**base)
+    e2 = ImageMaskMultiheadClassifier(geometry=_fuse_geometry_cfg(), **base)
+
+    # E1（mode 缺省为 none）不得出现任何几何参数：旧 checkpoint 的键集合必须完全不变
+    assert not any(
+        k.startswith(("geometry.", "geo_fusion.")) for k in e1.state_dict()
+    ), "mode=none 时不应出现几何参数"
+    assert not hasattr(e1, "geo_mode"), "mode=none 不应有 geo_mode 诊断属性"
+    # E2 相对 E1 只多出「几何编码器 + 零初始化投影」两类参数
+    missing, unexpected = e2.load_state_dict(e1.state_dict(), strict=False)
+    assert {k.split(".")[0] for k in missing} == {"geometry", "geo_fusion"}, (
+        f"E2 只该缺几何参数，实际缺 {sorted(missing)[:5]}"
+    )
+    assert not unexpected, f"E1 权重里出现了 E2 没有的键：{unexpected}"
+
+    # 第 0 步等价：geo_fusion 全零 ⇒ 输出与 E1 逐元素相同（等价于以 E1 权重热启动）
+    torch.manual_seed(0)
+    image = torch.rand(2, 1, 3 + 4, 32, 32)
+    geometry = torch.randn(2, 1, 48)
+    e1.eval()
+    e2.eval()
+    with torch.no_grad():
+        out_e1 = e1(image=image)
+        out_e2 = e2(image=image, geometry=geometry)
+    for task in ("manner", "place", "voicing", "vowel_backness"):
+        assert torch.equal(out_e1["logits"][task], out_e2["logits"][task]), (
+            f"E2 第 0 步的 {task} 头与 E1 不一致：零初始化残差投影被破坏了"
+        )
+    assert torch.equal(out_e1["pooled_embedding"], out_e2["pooled_embedding"]), (
+        "E2 第 0 步的池化特征与 E1 不一致"
+    )
+
+    # 梯度：第 0 步只有 geo_fusion 有梯度（几何编码器梯度严格为 0），走一步后两者都有
+    e2.train()
+    optimizer = torch.optim.SGD(e2.parameters(), lr=0.1)
+    logits = e2(image=image, geometry=geometry)["logits"]
+    (logits["manner"].sum() + logits["vowel_backness"].sum()).backward()
+    fusion_grad = float(e2.geo_fusion.weight.grad.abs().sum())
+    encoder_grad = float(e2.geometry.conv[0].conv.weight.grad.abs().sum())
+    assert fusion_grad > 0, "geo_fusion 没有梯度，残差投影学不到东西"
+    assert encoder_grad == 0, (
+        "第 0 步几何编码器的梯度应严格为 0（geo_fusion 权重全零堵住了反向路径），"
+        f"实际 {encoder_grad}"
+    )
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    logits = e2(image=image, geometry=geometry)["logits"]
+    (logits["manner"].sum() + logits["vowel_backness"].sum()).backward()
+    assert float(e2.geometry.conv[0].conv.weight.grad.abs().sum()) > 0, (
+        "走一步之后几何编码器仍无梯度，支线永远不会学"
+    )
+
+    # fuse 时缺 geometry 必须报错（配置 / 数据层错位不能静默跑）
+    e2.eval()
+    try:
+        e2(image=image)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("mode=fuse 且 geometry=None 时必须抛 ValueError")
+
+    # only 用错模型类必须报错
+    try:
+        ImageMaskMultiheadClassifier(geometry={"mode": "only"}, **base)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("ImageMaskMultiheadClassifier 收到 mode='only' 时必须抛 ValueError")
+    print("[PASS] T8a E2：零初始化等价 E1 / 梯度链路 / 缺几何量报错 / 误用类报错")
+
+
+def test_fuse_run_inference(csv_path: Path, root: Path) -> None:
+    """E2 的 ckpt 能走完整 run_inference（family=image_mask，geo_mode 写进 meta）。"""
+    import pandas as pd
+
+    config = _make_config(root, window_frames=5, geometry=_fuse_geometry_cfg())
+    # E2 的实验名（与 configs/img_mask_geo_fuse_ResNet50.yaml 一致）：含 mask → image_mask 族
+    config["experiment_name"] = "img_mask_geo_fuse"
+    params = resolve_mask_model_params(config, "")
+    assert params["geometry"]["mode"] == "fuse"
+    model = ImageMaskMultiheadClassifier(**params)
+    ckpt_path = root / "best_model_fuse.pt"
+    torch.save(
+        {
+            "fold": 1,
+            "epoch": 1,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": {},
+            "best_val_loss": 1.0,
+            "select_metric": "f1_mean",
+            "best_select_value": 0.0,
+            "config": config,
+        },
+        ckpt_path,
+    )
+
+    n_expected = len(
+        pd.read_csv(csv_path).query("subject == 'sub002' and task == 'bvt'")
+    ) - 4      # window_frames=5 会丢首尾各 2 帧
+    results, meta = run_inference(ckpt_path, device="cpu", mode="unseen_speaker")
+    assert meta["model_family"] == "image_mask", f"E2 模型族应为 image_mask，实际 {meta['model_family']}"
+    assert meta["geo_mode"] == "gt", f"E2 默认 geo_mode 应为 gt，实际 {meta['geo_mode']}"
+    assert results["manner"]["preds"].shape == (n_expected,), (
+        f"预测数应为 {n_expected}，实际 {results['manner']['preds'].shape}"
+    )
+
+    # 诊断路径：几何量置零也要能跑通（同一份 ckpt）
+    _, zero_meta = run_inference(
+        ckpt_path, device="cpu", mode="unseen_speaker", geo_mode="zero"
+    )
+    assert zero_meta["geo_mode"] == "zero", f"geo_mode 未生效：{zero_meta['geo_mode']}"
+    print("[PASS] T8b E2 端到端 run_inference：gt / zero 两条路径")
+
 
 class _ImageOnlyStub(torch.nn.Module):
     """假模型：只用图像的全局均值接分类头，``geometry`` 形参被接受但忽略。
@@ -805,6 +944,8 @@ def main() -> int:
         test_g0_model_structure(csv_path, root)
         test_g0_overfit_and_ckpt(root)
         test_g0_run_inference(csv_path, root)
+        test_fuse_semantics()
+        test_fuse_run_inference(csv_path, root)
         test_loop_equivalence(root)
 
     print("\n[test_img_geo] 全部通过")

@@ -17,6 +17,13 @@
 
 层次：模型层，只依赖 ``src/models/`` 内的 Conformer 与分类头，以及 ``data/mask_geometry.py``
 的维数/依赖表常量（纯 numpy，无 torch 依赖）。
+
+本文件是几何支线的**唯一定义处**，两个消费者：
+- ``GeometryOnlyClassifier``（``mode: "only"``，只用几何量，由 ``train_img_mask.py`` 构建）；
+- ``ImageMaskMultiheadClassifier``（``mode: "fuse"``）从本文件取 :class:`GeometryEncoder`
+  与 :func:`apply_geo_mode` 做零初始化残差相加。因此 ``img_mask_model.py`` 会 import 本文件，
+  而**反过来不允许**（本文件不得 import 任何 mask/organ 实现）。
+
 线程/生命周期：纯 ``nn.Module``，无可变全局状态；``geo_mode`` 只是评估期的诊断开关。
 """
 
@@ -29,7 +36,7 @@ from data.mask_geometry import (
     feature_organs,
     geometry_feature_dim,
     resolve_feature_cfg,
-    resolve_geometry_enabled,
+    resolve_geometry_mode,
 )
 from src.models.classifier import ClassificationHead
 from src.models.conformer_encoder import ConformerEncoder
@@ -54,15 +61,15 @@ def resolve_geometry_config(cfg) -> dict:
 
         * 特征计算（数据侧，同名键）：``dist_topk`` / ``smooth_kernel`` / ``velocity`` /
           ``feature_dim``（由 ``velocity`` 派生：48 或 26）；
-        * 开关：``enabled``（布尔，见 :func:`data.mask_geometry.resolve_geometry_enabled`）；
+        * 开关：``mode``（``none`` / ``only`` / ``fuse``，见
+          :func:`data.mask_geometry.resolve_geometry_mode`）；
         * 网络结构：``hidden_dim`` / ``conv_layers`` / ``conv_kernel_size`` /
           ``conformer_layers`` / ``conformer_heads`` / ``conformer_kernel_size`` /
           ``dropout``。
 
     Raises:
-        ValueError: ``enabled`` 不是布尔值；或结构参数越界（``conv_layers < 1``、卷积核不是
-            正奇数、``hidden_dim`` 不能被 ``conformer_heads`` 整除、``dropout`` 不在
-            ``[0, 1)``）。
+        ValueError: ``mode`` 非法；或结构参数越界（``conv_layers < 1``、卷积核不是正奇数、
+            ``hidden_dim`` 不能被 ``conformer_heads`` 整除、``dropout`` 不在 ``[0, 1)``）。
 
     Note:
         训练脚本、``src/eval/inference.py`` 与数据 loader 都从这里取配置，避免两边算出不同
@@ -96,7 +103,7 @@ def resolve_geometry_config(cfg) -> dict:
         raise ValueError(f"model.geometry.dropout 应在 [0, 1) 内，实际 {dropout}")
 
     return {
-        "enabled": resolve_geometry_enabled(cfg),
+        "mode": resolve_geometry_mode(cfg),
         "dist_topk": feature["dist_topk"],
         "smooth_kernel": feature["smooth_kernel"],
         "velocity": feature["velocity"],
@@ -111,41 +118,29 @@ def resolve_geometry_config(cfg) -> dict:
     }
 
 
-def resolve_geo_model_params(config: dict, classification_task: str, num_classes: int) -> dict:
-    """汇总 :class:`GeometryOnlyClassifier` 实际接收的构造实参。
+def build_geometry_encoder(geo_cfg: dict) -> "GeometryEncoder":
+    """按 ``resolve_geometry_config`` 的产物构建几何编码器。
+
+    ``"only"``（只用几何量）与 ``"fuse"``（图像 + 几何支线）两条路线共用本函数，保证两边的
+    编码器逐参数同构：否则同一份 ``model.geometry`` 会因构造处不同而得到不同结构，消融对比就
+    不成立。
 
     Args:
-        config: 完整训练配置；读 ``model.geometry`` 与 ``model.classifier.clf_hidden_dim``。
-        classification_task: ``""`` 表示四头多任务，否则为单任务名。
-        num_classes: 分类头占位维数（多任务写 18）；由调用方传，避免本模块重复维护
-            ``NUM_CLASSES`` 映射表。
+        geo_cfg: :func:`resolve_geometry_config` 的返回值（或等价的字典）。
 
     Returns:
-        可直接展开成 ``GeometryOnlyClassifier(**params)`` 的字典；日志与构造共用同一份，
-        保证「日志里记的 == 模型真正收到的」。
-
-    Raises:
-        ValueError: ``model.geometry.enabled`` 不为真时抛出——几何流水线没有图像输入，
-            关掉几何量就成了「空输入」，必须早失败。
-
-    Note:
-        ``dropout`` 只取 ``model.classifier.dropout``（缺省 0.1），几何编码器自己的 dropout
-        在 ``model.geometry.dropout`` 里，两者分开：前者与其它流水线的分类头口径一致。
+        未初始化的 :class:`GeometryEncoder`。
     """
-    geometry_cfg = resolve_geometry_config((config.get("model") or {}).get("geometry"))
-    if not geometry_cfg["enabled"]:
-        raise ValueError(
-            "img_geo 流水线需要 model.geometry.enabled: true——本流水线唯一的输入就是几何量，"
-            "关掉之后模型没有任何输入"
-        )
-    clf_cfg = (config.get("model") or {}).get("classifier") or {}
-    return {
-        "num_classes": num_classes,
-        "clf_hidden_dim": int(clf_cfg.get("clf_hidden_dim", 256)),
-        "dropout": float(clf_cfg.get("dropout", 0.1)),
-        "classification_task": classification_task,
-        "geometry": geometry_cfg,
-    }
+    return GeometryEncoder(
+        feature_dim=geo_cfg["feature_dim"],
+        hidden_dim=geo_cfg["hidden_dim"],
+        conv_layers=geo_cfg["conv_layers"],
+        conv_kernel_size=geo_cfg["conv_kernel_size"],
+        conformer_layers=geo_cfg["conformer_layers"],
+        conformer_heads=geo_cfg["conformer_heads"],
+        conformer_kernel_size=geo_cfg["conformer_kernel_size"],
+        dropout=geo_cfg["dropout"],
+    )
 
 
 def apply_geo_mode(geometry: torch.Tensor, mode: str) -> torch.Tensor:
@@ -372,13 +367,13 @@ class GeometryOnlyClassifier(nn.Module):
         clf_hidden_dim: 分类头隐层宽度。
         dropout: 分类头 dropout（几何编码器自己的 dropout 取自 ``geometry`` 块）。
         classification_task: ``""`` 为四头多任务，否则为单任务名。
-        geometry: ``model.geometry`` 配置块；必须给出且 ``enabled: true``。
-        **_: 吸收配置里可能残留的其它键（``img_size`` / ``mask_channels`` 等），它们对本模型
-            无效；这样调用方不必额外清洗参数字典。
+        geometry: ``model.geometry`` 配置块；必须给出且 ``mode == "only"``。
+        **_: 吸收配置里可能残留的其它键（``img_size`` / ``mask_channels`` / 多尺度键等），
+            它们对本模型无效；这样调用方不必额外清洗参数字典。
 
     Raises:
-        ValueError: ``geometry`` 缺失或 ``enabled`` 不为真时抛出——本模型没有任何图像输入，
-            关掉几何量等于空输入。
+        ValueError: ``geometry`` 缺失、或 ``mode`` 不是 ``"only"`` 时抛出——本模型没有任何
+            图像输入，关掉几何量等于空输入；而 ``"fuse"`` 应该用 ``ImageMaskMultiheadClassifier``。
 
     Note:
         ``forward`` 保留 ``image`` 形参但完全不用它：训练/评估循环与其它流水线共用同一套调用
@@ -397,23 +392,14 @@ class GeometryOnlyClassifier(nn.Module):
     ):
         super().__init__()
         geo_cfg = resolve_geometry_config(geometry)
-        if not geo_cfg["enabled"]:
+        if geo_cfg["mode"] != "only":
             raise ValueError(
-                "GeometryOnlyClassifier 需要 model.geometry.enabled: true；"
-                "几何量是本流水线唯一的输入"
+                "GeometryOnlyClassifier 需要 model.geometry.mode == \"only\"，"
+                f"实际 {geo_cfg['mode']!r}；融合（fuse）请用 ImageMaskMultiheadClassifier"
             )
         self.classification_task = classification_task or ""
         self.geo_cfg = geo_cfg
-        self.geometry = GeometryEncoder(
-            feature_dim=geo_cfg["feature_dim"],
-            hidden_dim=geo_cfg["hidden_dim"],
-            conv_layers=geo_cfg["conv_layers"],
-            conv_kernel_size=geo_cfg["conv_kernel_size"],
-            conformer_layers=geo_cfg["conformer_layers"],
-            conformer_heads=geo_cfg["conformer_heads"],
-            conformer_kernel_size=geo_cfg["conformer_kernel_size"],
-            dropout=geo_cfg["dropout"],
-        )
+        self.geometry = build_geometry_encoder(geo_cfg)
         # 分类头的 dropout 与几何编码器分开取：前者属 model.classifier 的配置口径
         self.classifier = ClassificationHead(
             input_type="pooled",
@@ -441,13 +427,13 @@ class GeometryOnlyClassifier(nn.Module):
 
         Raises:
             ValueError: ``geometry`` 为 ``None`` 时抛出。数据层只在
-                ``model.geometry.enabled: true`` 时才产出这个键，缺键说明配置与模型不一致——
+                ``model.geometry.mode != "none"`` 时才产出这个键，缺键说明配置与模型不一致——
                 静默跑下去会得到「没有输入」的模型。
         """
         if geometry is None:
             raise ValueError(
                 "GeometryOnlyClassifier 需要 batch['geometry']；请检查 "
-                "model.geometry.enabled 与 data.train_mask / data.eval_mask 是否一致"
+                "model.geometry.mode 与 data.train_mask / data.eval_mask 是否一致"
             )
         geometry = apply_geo_mode(geometry, self.geo_mode)
 
@@ -466,6 +452,6 @@ __all__ = [
     "GeometryEncoder",
     "GeometryOnlyClassifier",
     "apply_geo_mode",
-    "resolve_geo_model_params",
+    "build_geometry_encoder",
     "resolve_geometry_config",
 ]

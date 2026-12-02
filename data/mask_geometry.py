@@ -56,8 +56,11 @@ DEFAULT_DIST_TOPK = 5
 #: 静态量保留逐帧原值，避免把「单帧闭合」这类短事件抹平。
 DEFAULT_SMOOTH_KERNEL = (0.25, 0.5, 0.25)
 
-#: 几何特征是否随样本一起返回由 ``model.geometry.enabled`` 控制；本模块不读配置，
-#: 只提供下面的解析函数（loader 与 ``data/splits.py`` 共用，避免两处默认值漂移）
+#: ``model.geometry.mode`` 的合法取值：
+#: - ``"none"``：不启用（batch 无 ``geometry`` 键，模型与旧 checkpoint 完全一致）；
+#: - ``"only"``：只用几何量的独立模型（G0，``img_geo_model.GeometryOnlyClassifier``）；
+#: - ``"fuse"``：图像/mask 主干 + 几何支线残差相加（E2）。
+GEOMETRY_MODES = ("none", "only", "fuse")
 
 
 def geometry_feature_dim(velocity: bool = True) -> int:
@@ -73,30 +76,35 @@ def geometry_feature_dim(velocity: bool = True) -> int:
     return STATIC_DIM * (2 if velocity else 1) + VALID_DIM
 
 
-def resolve_geometry_enabled(cfg) -> bool:
-    """解析并校验 ``model.geometry.enabled``。
+def resolve_geometry_mode(cfg) -> str:
+    """解析并校验 ``model.geometry.mode``（``none`` / ``only`` / ``fuse``）。
 
     Args:
-        cfg: ``model.geometry`` 配置块；``None`` / 空字典表示未启用几何特征。
+        cfg: ``model.geometry`` 配置块；``None`` / 空字典表示未启用（返回 ``"none"``）。
 
     Returns:
-        是否启用。缺键时为 ``False``（与改动前的行为一致）。
+        ``"none"`` / ``"only"`` / ``"fuse"`` 之一（小写化、去空白）。
 
     Raises:
-        ValueError: 取值不是布尔值时抛出。
+        ValueError: 取值不是字符串，或不在 :data:`GEOMETRY_MODES` 内时抛出。
 
     Note:
-        显式要求布尔值：写 ``enabled: "true"``（字符串）或 ``enabled: 1``（数字）都会报错，
-        避免「看起来开了但实际是字符串而被当成 truthy/非 truthy」这类静默错位。
-        YAML 的 ``true`` / ``false`` 会解析成布尔值，正常写法不会触发这个限制。
+        布尔值被显式拒绝：YAML 里写 ``mode: off`` 会被解析成 ``False``，写 ``mode: on``
+        会被解析成 ``True``，两者都会静默变成「看起来配了但没生效」。这里响亮失败，要求写
+        带引号的 ``"none"`` / ``"only"`` / ``"fuse"``。
     """
-    raw = (cfg or {}).get("enabled", False)
-    if not isinstance(raw, bool):
+    raw = (cfg or {}).get("mode", "none")
+    if isinstance(raw, bool):
         raise ValueError(
-            "model.geometry.enabled 必须是布尔值（YAML 的 true / false），"
-            f"实际得到 {raw!r}（{type(raw).__name__}）"
+            "model.geometry.mode 不能写成 YAML 布尔值（off/on 会被解析成 False/True）；"
+            f"请写 \"none\" / \"only\" / \"fuse\"，实际得到 {raw!r}"
         )
-    return raw
+    mode = str(raw).strip().lower()
+    if mode not in GEOMETRY_MODES:
+        raise ValueError(
+            f"model.geometry.mode 只能是 {list(GEOMETRY_MODES)}，实际得到 {raw!r}"
+        )
+    return mode
 
 
 def resolve_feature_cfg(cfg) -> dict:
@@ -318,10 +326,11 @@ __all__ = [
     "ORGAN_PAIRS",
     "STATIC_DIM",
     "VALID_DIM",
+    "GEOMETRY_MODES",
     "DEFAULT_DIST_TOPK",
     "DEFAULT_SMOOTH_KERNEL",
     "geometry_feature_dim",
-    "resolve_geometry_enabled",
+    "resolve_geometry_mode",
     "resolve_feature_cfg",
     "frame_geometry",
     "feature_organs",
