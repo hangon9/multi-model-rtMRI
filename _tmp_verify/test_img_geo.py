@@ -11,7 +11,7 @@
 - T5 配置解析的失败语义（``mode: off`` 被 YAML 解析成布尔、``velocity`` 改维数、
   ``hidden_dim`` 不能被头数整除）；
 - T6 G0（``mode: "only"``）：结构 / 梯度 / 优化器分组 / ``geo_mode`` 诊断开关 /
-  小批量过拟合 + checkpoint 存取 + ``run_inference`` 冒烟（模型族 ``image_geo``）；
+  小批量过拟合 + checkpoint 存取 + ``run_inference`` 冒烟（模型族 ``image_mask``）；
 - T7 几何版训练循环与 baseline 循环在「几何量被忽略」的假模型上给出相同的 loss 与指标
   （两份循环是手工同步的，这是唯一的守门测试）；
 - T8 E2（``mode: "fuse"``）：第 0 步与 E1 逐元素等价、梯度链路、缺几何量报错、
@@ -641,7 +641,7 @@ def test_g0_overfit_and_ckpt(root: Path) -> None:
 
 
 def test_g0_run_inference(csv_path: Path, root: Path) -> None:
-    """G0 走完整 run_inference：模型族判为 image_geo、geo_mode 写进 meta。"""
+    """G0 走完整 run_inference：模型族归为 image_mask、geo_mode 写进 meta。"""
     import pandas as pd
 
     config = _g0_config(root)
@@ -668,7 +668,9 @@ def test_g0_run_inference(csv_path: Path, root: Path) -> None:
     # window_frames=11 会丢首尾各 5 帧
     n_expected -= 10
     results, meta = run_inference(ckpt_path, device="cpu", mode="unseen_speaker")
-    assert meta["model_family"] == "image_geo", f"模型族不对：{meta['model_family']}"
+    assert meta["model_family"] == "image_mask", (
+        f"G0 归 image_mask 族，实际 {meta['model_family']}"
+    )
     assert meta["geo_mode"] == "gt", f"默认 geo_mode 应为 gt，实际 {meta['geo_mode']}"
     assert results["manner"]["preds"].shape == (n_expected,), (
         f"unseen_speaker 的 manner 预测数应为 {n_expected}，"

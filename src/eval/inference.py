@@ -58,8 +58,8 @@ _EXPERIMENT_TO_FAMILY: dict[str, str] = {
     "img_mask_oracle_ResNet50":           "image_mask",
     # E2：同样的 mask 模型 + 零初始化的几何支线（仍属 image_mask 族）
     "img_mask_geo_fuse":                  "image_mask",
-    # 纯几何量实验（输入是 [B,T,48]，没有图像）
-    "img_geo_only":                       "image_geo",
+    # 纯几何量实验（输入是 [B,T,48]）：仍归 image_mask 族，模型类由 model.geometry.mode 决定
+    "img_geo_only":                       "image_mask",
     # 训练期用 mask 做分割监督、推理只用图像（可部署）：器官 masked pooling
     "img_organ_ResNet50":                 "image_organ",
     "multimodal_fusion_concat":           "multimodal_fusion",
@@ -81,8 +81,6 @@ MODEL_FAMILY_ALIASES: dict[str, str] = {
     "image_mask": "image_mask",
     # 训练期 mask 做分割监督、推理只用图像（器官 masked pooling）
     "image_organ": "image_organ",
-    # 纯几何量（输入是 [B,T,48]，没有图像）；ckpt 里带 ``geometry.*`` 参数
-    "image_geo": "image_geo",
 }
 
 # 内部标签集合：``resolve_model_family_override`` 用它保证幂等（内部标签原样返回），
@@ -183,7 +181,7 @@ def _resolve_model_family(
 ) -> str:
     """
     Return the model-family tag ("contrastive" | "audio" | "image" |
-    "image_mask" | "image_organ" | "image_geo" | "multimodal_fusion") for a checkpoint.
+    "image_mask" | "image_organ" | "multimodal_fusion") for a checkpoint.
 
     Resolution order
     ────────────────
@@ -239,15 +237,12 @@ def _resolve_model_family(
         lname = experiment_name.lower()
         # organ / mask / geo 必须先判：下面的 ("img", "resnet", ...) 会把含 img 的实验名判成
         # image，那样新 ckpt 会被当普通 image 模型建出来，直到 load_state_dict 才报错。
-        # 三者的顺序按「谁更特定」排：img_organ_* → organ；img_mask_*（含 E2 的
-        # img_mask_geo_fuse）→ mask；只有名字里确实没有 mask / organ 时才归 geo（G0 的
-        # img_geo_only）。两边都由同一个构建函数按 mode 选类，族只决定 forward 传哪些键。
+        # organ 比 mask 更特定（img_organ_maskpool 归 organ）；geo 也算 mask 族——几何量由
+        # mask 推出，且模型类由 ckpt 里的 model.geometry.mode 决定，不需要另一族。
         if "organ" in lname:
             return "image_organ"
-        if "mask" in lname:
+        if "mask" in lname or "geo" in lname:
             return "image_mask"
-        if "geo" in lname:
-            return "image_geo"
         if any(k in lname for k in ("img", "resnet", "vit", "distill", "kd")):
             return "image"
         if any(k in lname for k in ("fusion", "multimodal")):
@@ -472,29 +467,6 @@ def _build_image_mask_model(
     return ImageMaskMultiheadClassifier(**kwargs).to(device)
 
 
-def _build_image_geo_model(
-    config: dict[str, Any],
-    classification_task: str,
-    device: torch.device,
-) -> GeometryOnlyClassifier:
-    """构建纯几何量流水线（``image_geo`` 族）的推理副本。
-
-    Args:
-        config: checkpoint 内嵌配置。
-        classification_task: "" 表示四头多任务，否则为单任务名。
-        device: 建好模型随手 ``.to(device)``。
-
-    Returns:
-        参数未载入的模型，由 :func:`_load_state` 严格加载。
-
-    Note:
-        实现就是 :func:`_build_image_mask_model`：``mode == "only"`` 时它已经建的是
-        ``GeometryOnlyClassifier``。单独留一层是因为实验名里带 ``geo`` 的 ckpt 会被判成
-        ``image_geo`` 族，保持「族 → 构建函数」一一对应比让两个族共用一个名字清楚。
-    """
-    return _build_image_mask_model(config, classification_task, device)
-
-
 def _build_image_organ_model(
     config: dict[str, Any],
     classification_task: str,
@@ -559,8 +531,6 @@ def _build_model(
         return _build_image_model(config, classification_task, device)
     if model_family == "image_mask":
         return _build_image_mask_model(config, classification_task, device)
-    if model_family == "image_geo":
-        return _build_image_geo_model(config, classification_task, device)
     if model_family == "image_organ":
         return _build_image_organ_model(config, classification_task, device)
     if model_family == "multimodal_fusion":
@@ -609,27 +579,27 @@ def _load_state(model: nn.Module, state_dict: dict, model_family: str) -> None:
 
 
 def _require_eval_mask(config: dict, model_family: str, checkpoint_path) -> None:
-    """校核 ``image_mask`` / ``image_geo`` 族在评估期真的会拿到 mask（或其衍生的几何量）。
+    """校核 ``image_mask`` 族在评估期真的会拿到 mask（或其衍生的几何量）。
 
     Args:
         config: checkpoint 内嵌配置。
-        model_family: 模型族标签；其它族直接返回。
+        model_family: 模型族标签；非 ``image_mask`` 时直接返回。
         checkpoint_path: 仅用于错误信息，便于定位是哪个 ckpt 的配置不对。
 
     Raises:
-        ValueError: 这两族的 ckpt 在评估期不读 mask 时抛出。
+        ValueError: ``image_mask`` 族的 ckpt 在评估期不读 mask 时抛出。
 
     Note:
-        ``image_geo`` 不把 mask 当输入通道，但几何量由 mask 推出，同样要求评估期读 mask，
-        所以这条检查对它同样成立。历史 checkpoint 只有 ``data.use_mask``，
-        ``resolve_use_mask`` 会按旧语义兼容成 true。
+        G0（``mode: "only"``）与 E2（``mode: "fuse"``）虽然不一定把 mask 当输入通道，
+        但几何量由 mask 推出，同样要求评估期读 mask，所以这条检查对它们同样成立。
+        历史 checkpoint 只有 ``data.use_mask``，``resolve_use_mask`` 会按旧语义兼容成 true。
     """
-    if model_family not in ("image_mask", "image_geo"):
+    if model_family != "image_mask":
         return
 
     if not resolve_use_mask(config["data"], "eval"):
         raise ValueError(
-            f"{checkpoint_path} 属于 {model_family} 族，模型输入需要器官 mask 通道"
+            f"{checkpoint_path} 属于 image_mask 族，模型输入需要器官 mask 通道"
             "（或由 mask 推出的几何量），但 ckpt 配置里的 data.eval_mask 为 false"
             "（dataloader 只会给 3 通道图像，也不会有 geometry 键）。"
             "请把 data.eval_mask 置为 true 后重新评估。"
@@ -712,13 +682,13 @@ def _forward(
             attn_mask = attn_mask.to(device)
         return model(audio=audio, attention_mask=attn_mask)
 
-    if model_family in ("image", "image_mask", "image_organ", "image_geo"):
-        # image_mask / image_geo 族的 mask 已经在 image 张量里（数据层拼好的 [B,T,3+4,H,W]），
+    if model_family in ("image", "image_mask", "image_organ"):
+        # image_mask 族（含 G0 / E2）的 mask 已经在 image 张量里（数据层拼好的 [B,T,3+4,H,W]），
         # 因此与 image 族同一路调用；不能只传 3 通道灰度图，模型会因通道数不符而报错。
         # image_organ 族反过来：训练期可能给 7 通道，模型内部只取前 3 通道，评估期
         # eval_mask=false 时给 3 通道，两种情况输出相同。
         # geometry 键只在 model.geometry.mode != "none" 时存在（数据层按 ckpt config 决定）：
-        # 存在就传（G0 / E2），不存在就不传（E1 / 普通图像流水线），“是否需要几何量”由模型
+        # 存在就传（G0 / E2），不存在就不传（E1 / 普通图像流水线）；「是否需要几何量」由模型
         # 自己判断（G0 与 fused 模型都会在缺键时报错）。
         image = batch["image"].to(device)
         geometry = batch.get("geometry")
@@ -778,7 +748,7 @@ def run_inference_all_folds(
         timit_root: USC-TIMIT 根目录，仅 ``mode == "timit"`` 时使用，透传给 ``run_inference``。
         timit_subjects: 仅评估这些被试验；None 表示全部。
         mask_mode: 仅 ``image_mask`` 族有效，透传给 ``run_inference``。
-        geo_mode: 仅 ``image_geo`` 族（纯几何量）有效，透传给 ``run_inference``。
+        geo_mode: 仅 ``image_mask`` 族里带几何支线的 ckpt 有效，透传给 ``run_inference``。
 
     Returns:
         ``{fold_id: (results, meta)}``，键按 fold 升序（``discover_fold_checkpoints`` 已排序）。
@@ -836,8 +806,8 @@ def run_inference(
     timit_subjects  : 只评估这些被试目录；None 表示全部。
     mask_mode       : 仅 ``image_mask`` 族有效；``"gt"`` 用真值 mask、``"zero"`` 置零、
                       ``"shuffle"`` 按样本打乱。E2/E3 诊断靠它复用同一份 ckpt。
-    geo_mode        : 仅 ``image_geo`` 族（纯几何量）有效；``"gt"`` 用真值几何量、
-                      ``"zero"`` 置零、``"shuffle"`` 按样本打乱。
+    geo_mode        : 仅带几何支线的 ckpt（``model.geometry.mode != "none"``）有效；
+                      ``"gt"`` 用真值几何量、``"zero"`` 置零、``"shuffle"`` 按样本打乱。
 
     Model-family detection order
     ────────────────────────────
@@ -853,8 +823,8 @@ def run_inference(
     • "audio"        → AudioMultiHeadClassifier      (audio branch)
     • "image"        → ImageMultiheadClassifier      (image branch)
     • "image_mask"   → ImageMaskMultiheadClassifier  (image + 真值 mask，oracle)
+                       或 GeometryOnlyClassifier        (``mode: "only"``，纯几何量) 
     • "image_organ"  → ImageOrganMultiheadClassifier (image + 预测软 mask，可部署)
-    • "image_geo"    → GeometryOnlyClassifier        (纯几何量，无图像，不可部署)
     • "multimodal_fusion" → AudioVisionFusionModel   (image + audio)
 
     Returns

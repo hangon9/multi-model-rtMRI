@@ -86,8 +86,10 @@ Shared across all pipelines:
 - Fusion extras (`configs/multimodal_fusion_*.yaml`): `model.audio_modality_dropout.enabled`（训练期音频模态 dropout）；`model.ogm_ge.{enabled,alpha,modulation_starts_epoch,modulation_ends_epoch,noise_scale_multiplier,min_kept_batch_size,modulation_target}`（训练期 OGM-GE 梯度调制，默认 `enabled: false`；`modulation_target: auto` 在 Adam/AdamW 上把 k 施加到分支 param-group lr，因为梯度缩放会被 Adam 的 `m/sqrt(v)` 归一化抵消；默认值只在 `train_multimodal_fusion.resolve_ogm_ge_cfg` 维护，模型不读该块）。
 - 几何量 (`model.geometry.mode` ∈ {`"none"`, `"only"`, `"fuse"`}，只影响 `train_img_mask.py`，不要写 `off`——YAML 会解析成 `False` 并报错，见 `data.mask_geometry.resolve_geometry_mode`)：
   - `"none"`（E1）：batch 无 `geometry` 键、模型无几何参数，行为与旧 checkpoint 完全一致；
-  - `"only"`（G0，`configs/img_geo_only_ResNet50.yaml`）：模型换成 `src/models/img_geo_model.py::GeometryOnlyClassifier`（不建 ResNet），评估端实验名含 `geo` 不带 `mask` → 模型族 `image_geo`；
-  - `"fuse"`（E2，`configs/img_mask_geo_fuse_ResNet50.yaml`）：`ImageMaskMultiheadClassifier` 多一路几何编码器 + **零初始化**的 `geo_fusion` 残差投影（第 0 步与 E1 逐元素相同），评估端仍是 `image_mask` 族。
+  - `"only"`（G0，`configs/img_geo_only_ResNet50.yaml`）：模型换成 `src/models/img_geo_model.py::GeometryOnlyClassifier`（不建 ResNet）；
+  - `"fuse"`（E2，`configs/img_mask_geo_fuse_ResNet50.yaml`）：`ImageMaskMultiheadClassifier` 多一路几何编码器 + **零初始化**的 `geo_fusion` 残差投影（第 0 步与 E1 逐元素相同）。
+
+  三者评估端都归 **`image_mask` 模型族**（实验名含 `mask` 或 `geo` 即可识别），具体建哪个类由 ckpt 里的 `mode` 决定，不单列 `image_geo` 族。
 
   其它几何键：`{dist_topk,smooth_kernel,velocity,hidden_dim,conv_layers,conv_kernel_size,conformer_layers,conformer_heads,conformer_kernel_size,dropout}` + `train.lr_geometry`。几何量由 `data/mask_geometry.py` 从**原尺寸** mask 算出（48 维 = 22 静态 + 22 速度 + 4 存在标志；`velocity: false` 时 26 维），因此 `mode != "none"` 要求 `data.train_mask` **和** `data.eval_mask` 都为 `true`；几何编码器只定义一处（`img_geo_model.py`，`build_geometry_encoder`），`img_mask_model.py` 的 E2 与 `only` 共用它，构造实参统一由 `resolve_geometry_config` 解析。
 

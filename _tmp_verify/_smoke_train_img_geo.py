@@ -233,9 +233,9 @@ def main() -> int:
         from src.eval.inference import run_inference
 
         results, meta = run_inference(best, device="cpu", mode="unseen_speaker")
-        expect_family = "image_geo" if mode == "only" else "image_mask"
-        assert meta["model_family"] == expect_family, (
-            f"模型族应为 {expect_family}，实际 {meta['model_family']}"
+        # G0（only）与 E2（fuse）都归 image_mask 族：模型类由 ckpt 里的 mode 决定
+        assert meta["model_family"] == "image_mask", (
+            f"模型族应为 image_mask，实际 {meta['model_family']}"
         )
         assert meta["geo_mode"] == "gt", f"geo_mode 不对：{meta['geo_mode']}"
         assert results["manner"]["preds"].size > 0, "推理没有产出任何预测"
