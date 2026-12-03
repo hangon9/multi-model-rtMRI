@@ -485,7 +485,7 @@ def test_selection_direction_and_ckpt_fields():
             train_contrast.evaluate,
         ) = (
             lambda cfg: _make_fake_split(),
-            lambda df, cfg, train=True: _StubTrainLoader(),
+            lambda df, cfg, train=True, **kw: _StubTrainLoader(),
             _StubTrainModel,
             lambda *a, **k: {"loss": 1.0, "cls_loss": 1.0, "contrast_loss": 0.0, "acc": {"mean": 0.5}},
             fake_evaluate,
@@ -536,7 +536,7 @@ def test_selection_direction_and_ckpt_fields():
             train_contrast.evaluate,
         ) = (
             lambda cfg: _make_fake_split(),
-            lambda df, cfg, train=True: _StubTrainLoader(),
+            lambda df, cfg, train=True, **kw: _StubTrainLoader(),
             _StubTrainModel,
             lambda *a, **k: {"loss": 1.0, "cls_loss": 1.0, "contrast_loss": 0.0, "acc": {"mean": 0.5}},
             fake_evaluate,

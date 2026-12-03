@@ -22,7 +22,11 @@ from torch.optim import AdamW
 from tqdm import tqdm
 from sklearn.model_selection import GroupKFold
 
-from data.splits import make_train_test_split, create_dataloader
+from data.splits import (
+    check_pipeline_modalities,
+    create_dataloader,
+    make_train_test_split,
+)
 from src.eval.f1 import (
     CONSONANT_MANNER_MAX as _CONSONANT_MANNER_MAX,
     CONSONANT_MANNER_MIN as _CONSONANT_MANNER_MIN,
@@ -672,6 +676,13 @@ def main():
     logger.info(f"Using device: {device}")
 
     # ---- data ----
+    # 图像基线只用图像：任何阶段都不该请求 audio
+    check_pipeline_modalities(
+        config,
+        {"train": {"image"}, "val": {"image"}, "eval": {"image"}},
+        "train_img_baseline.py",
+    )
+
     train_val_df, _test_sets = make_train_test_split(config)
     logger.info(
         f"unseen_speakers={data_cfg.get('unseen_speakers')} "
@@ -733,10 +744,13 @@ def main():
         val_df = train_val_df.iloc[val_idx].reset_index(drop=True)
         logger.info(f"Train samples: {len(train_df)}, Val samples: {len(val_df)}")
 
-        train_loader = create_dataloader(train_df, config, train=True)
+        train_loader = create_dataloader(train_df, config, train=True, phase="train")
         # 验证集固定种子全局打乱，种子与折内其它随机性同源（data.seed + fold_id）
         val_loader = create_dataloader(
-            shuffle_val_dataframe(val_df, seed + fold_id), config, train=False
+            shuffle_val_dataframe(val_df, seed + fold_id),
+            config,
+            train=False,
+            phase="val",
         )
 
         # ---- model ----

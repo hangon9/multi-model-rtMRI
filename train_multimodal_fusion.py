@@ -24,7 +24,11 @@ from sklearn.model_selection import GroupKFold
 from torch.optim import AdamW
 from tqdm import tqdm
 
-from data.splits import create_dataloader, make_train_test_split
+from data.splits import (
+    check_pipeline_modalities,
+    create_dataloader,
+    make_train_test_split,
+)
 from src.eval.f1 import (
     CONSONANT_MANNER_MAX as _CONSONANT_MANNER_MAX,
     CONSONANT_MANNER_MIN as _CONSONANT_MANNER_MIN,
@@ -1143,6 +1147,17 @@ def main():
     logger.info(f"Config loaded from {args.config}")
     logger.info(f"Using device: {device}")
 
+    # 融合模型训练与推理都依赖两个模态，任何阶段缺一个都会直接 KeyError
+    check_pipeline_modalities(
+        config,
+        {
+            "train": {"image", "audio"},
+            "val": {"image", "audio"},
+            "eval": {"image", "audio"},
+        },
+        "train_multimodal_fusion.py",
+    )
+
     train_val_df, _test_sets = make_train_test_split(config)
     logger.info(
         f"unseen_speakers={data_cfg.get('unseen_speakers')} "
@@ -1212,10 +1227,13 @@ def main():
         val_df = train_val_df.iloc[val_idx].reset_index(drop=True)
         logger.info(f"Train samples: {len(train_df)}, Val samples: {len(val_df)}")
 
-        train_loader = create_dataloader(train_df, config, train=True)
+        train_loader = create_dataloader(train_df, config, train=True, phase="train")
         # 验证集固定种子全局打乱，种子与折内其它随机性同源（data.seed + fold_id）
         val_loader = create_dataloader(
-            shuffle_val_dataframe(val_df, seed + fold_id), config, train=False
+            shuffle_val_dataframe(val_df, seed + fold_id),
+            config,
+            train=False,
+            phase="val",
         )
 
         model = AudioVisionFusionModel(**model_params).to(device)

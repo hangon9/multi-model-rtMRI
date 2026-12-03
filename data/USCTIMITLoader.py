@@ -78,6 +78,7 @@ class USCTIMITDataset(USCAnnot16Dataset):
         cache_audio: bool = True,
         audio_cache_size: int = 8,
         use_mask: bool = False,
+        modalities=None,
         mask_values=None,
         geometry_cfg=None,
     ):
@@ -98,11 +99,13 @@ class USCTIMITDataset(USCAnnot16Dataset):
                 19s 的 wav × 30 万帧会慢到不可用，仅在调试时使用。
             audio_cache_size: 音频缓存的最大句数（LRU）。TIMIT 按句连续访问，8 句
                 已足够覆盖乱序的少量回跳；调大可换更少的重复解码、更高的常驻内存。
-            use_mask: 是否额外读同帧的器官 mask（``img_mask_oracle`` 流水线用）。
-                本地只有部分被试带 mask（如 ``data/USC-TIMIT/masks/f1``），
-                所以开启时会在构造期做一次覆盖检查，缺 mask 直接报错。
+            use_mask: 旧别名：额外读同帧的器官 mask（``img_mask_oracle`` 流水线用）。
+                ``modalities`` 给了就以它为准。本地只有部分被试带 mask（如
+                ``data/USC-TIMIT/masks/f1``），所以开启时会在构造期做一次覆盖检查，缺 mask 直接报错。
+            modalities: 要加载的模态集合（``image`` / ``audio`` / ``mask``）；未请求的模态
+                不会出现在样本里，不含 ``audio`` 时波形解码与 LRU 缓存完全不会启用。
             mask_values: 4 个器官灰度值，顺序即 one-hot 通道顺序；
-                ``use_mask=False`` 时不读。
+                不含 ``mask`` 时不读。
             geometry_cfg: ``model.geometry`` 配置块；透传给基类（几何量由 mask 推出，
                 因此要求 ``use_mask=True``）。不传时样本键集合与旧版一致。
 
@@ -124,6 +127,7 @@ class USCTIMITDataset(USCAnnot16Dataset):
             cache_audio=cache_audio,
             data_augment=False,
             use_mask=use_mask,
+            modalities=modalities,
             mask_values=mask_values,
             geometry_cfg=geometry_cfg,
         )

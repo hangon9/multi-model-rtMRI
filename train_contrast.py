@@ -33,7 +33,11 @@ from sklearn.model_selection import GroupKFold
 from torch.optim import AdamW
 from tqdm import tqdm
 
-from data.splits import create_dataloader, make_train_test_split
+from data.splits import (
+    check_pipeline_modalities,
+    create_dataloader,
+    make_train_test_split,
+)
 from src.eval.f1 import (
     CONSONANT_MANNER_MAX as _CONSONANT_MANNER_MAX,
     CONSONANT_MANNER_MIN as _CONSONANT_MANNER_MIN,
@@ -708,6 +712,17 @@ def main():
     logger.info(f"Config loaded from {args.config}")
     logger.info(f"Using device: {device}")
 
+    # 对比学习：音频只是训练期教师，推理只用图像，所以只有 eval 不请求 audio
+    check_pipeline_modalities(
+        config,
+        {
+            "train": {"image", "audio"},
+            "val": {"image", "audio"},
+            "eval": {"image"},
+        },
+        "train_contrast.py",
+    )
+
     train_val_df, _test_sets = make_train_test_split(config)
     logger.info(
         f"unseen_speakers={data_cfg.get('unseen_speakers')} "
@@ -762,9 +777,14 @@ def main():
         val_df = train_val_df.iloc[val_idx].reset_index(drop=True)
         logger.info(f"Train samples: {len(train_df)}, Val samples: {len(val_df)}")
 
-        train_loader = create_dataloader(train_df, config, train=True)
+        train_loader = create_dataloader(train_df, config, train=True, phase="train")
+        # 验证集固定种子全局打乱；phase="val" 读 data.modalities.val（对比流水线 val 也算
+        # contrast loss，因此需要 audio）
         val_loader = create_dataloader(
-            shuffle_val_dataframe(val_df, seed + fold_id), config, train=False
+            shuffle_val_dataframe(val_df, seed + fold_id),
+            config,
+            train=False,
+            phase="val",
         )
 
         # 逐折构建：教师路径里的 {fold} 需要用当前折号解析，模型内部的日志也会带上折号

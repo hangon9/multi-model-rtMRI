@@ -29,20 +29,20 @@ class USCAnnot16Dataset(Dataset):
     与数据源无关，因此 USC-TIMIT 子类只需覆盖四个命名规则类属性即可复用。
 
     给了 ``geometry_cfg`` 时还会多返回键 ``"geometry"``（``[T, 48]`` 的逐帧几何量，
-    见 ``data/mask_geometry.py``）。几何量必须由 mask 推出，所以它与 ``use_mask`` 绑定：
-    只给 ``geometry_cfg`` 而 ``use_mask=False`` 会在构造期报错。
+    见 ``data/mask_geometry.py``）。几何量必须由 mask 推出，所以它与 ``mask`` 模态绑定。
 
-    音频通道不受 mask 开关影响：两种情况都解码真实波形，以便后续图像+音频+mask
-    三模态同时训练时复用同一条数据路径。
+    模态按需加载（``modalities``）：只读取被请求的模态，未请求的键不会出现在样本里。
+    帧集合与模态无关——边界帧裁剪只看 ``window_frames``（图像窗口要能凑齐 T 帧），
+    与音频无关：音频窗口在句首/句尾由 ``data/slice_audio.py`` 零填充合法存在。
 
     Attributes:
-        use_mask: 是否启用 mask 输入；False 时本类的行为与旧版逐字节一致。由
-            ``data/splits.py`` 按阶段解析 ``data.train_mask`` / ``data.eval_mask`` 后
-            传入，本类不读配置。
+        modalities: 本实例要加载的模态集合，元素取自 ``{"image", "audio", "mask"}``。
+            ``"mask"`` 表示图像带器官 one-hot 通道（后 4 通道）。
+        use_mask: 即 ``"mask" in modalities``；保留旧属性名供子类与测试读取。由
+            ``data/splits.py`` 按阶段解析后传入，本类不读配置。
         mask_values: ``use_mask=True`` 时的 4 个器官灰度值，顺序即 one-hot 通道顺序。
         geometry_cfg: ``model.geometry`` 配置块（或只含 ``dist_topk`` / ``smooth_kernel`` /
-            ``velocity`` 的子字典）；``None`` 表示不算几何量，此时 ``__getitem__`` 的返回
-            结构与改动前完全一致。
+            ``velocity`` 的子字典）；``None`` 表示不算几何量。
     """
 
     # 取邻帧用的文件名规则：类属性而非硬编码，USC-TIMIT 子类覆盖它们即可换命名习惯。
@@ -67,9 +67,35 @@ class USCAnnot16Dataset(Dataset):
         cache_audio=True,
         data_augment: bool | dict | None = False,
         use_mask: bool = False,
+        modalities=None,
         mask_values=None,
         geometry_cfg=None,
     ):
+        """扫描 df、裁剪边界帧、按需准备 mask LUT 与几何配置。
+
+        Args:
+            dataframe: 帧级 DataFrame，需含 ``subject`` / ``task`` / ``frame_idx`` /
+                ``image_path`` / ``audio_path`` 与 18 个标签列。
+            untrained_subjects / untrained_tasks: 需要从 df 中剔除的被试 / 任务；None 表示不删。
+            image_size: 图像缩放后的边长；mask 也缩到同一尺寸。
+            target_sample_rate: 波形重采样目标采样率（Hz）。
+            fps: 帧率，用于把帧号换算成音频时间戳。
+            window_frames: 图像 / 音频窗口覆盖的帧数，奇数；>1 时丢首尾越界帧（与模态无关）。
+            train: True 时启用 data_augment（打乱由外层 DataLoader 负责）。
+            label_columns: 标签列名与顺序；None 用默认 18 列。
+            cache_audio: 是否永久缓存解码后的整段波形。
+            data_augment: 布尔或字典形式的增强配置（键见 ``__getitem__`` 路径）。
+            use_mask: 旧别名，只在没给 ``modalities`` 时生效。
+            modalities: 要加载的模态集合，元素取自 ``{"image", "audio", "mask"}``；
+                None 表示按旧语义（image + audio，``use_mask`` 为真时再加 mask）。
+            mask_values: ``mask`` 在模态里时的 4 个器官灰度值，顺序即 one-hot 通道顺序。
+            geometry_cfg: ``model.geometry`` 块；非 None 时要求模态含 ``mask``。
+
+        Raises:
+            ValueError: 缺必需列、``modalities`` 与 ``use_mask`` 矛盾、
+                ``geometry_cfg`` 缺 ``mask`` 模态、或 ``mask`` 缺 ``mask_values``。
+            RuntimeError: 过滤 / 裁剪后没有任何样本。
+        """
         self.df = dataframe.reset_index(drop=True)
         self.image_size = image_size
         self.target_sample_rate = target_sample_rate
@@ -79,16 +105,30 @@ class USCAnnot16Dataset(Dataset):
         self.cache_audio = cache_audio
         self.audio_cache = {}
         self.data_root = None
-        # mask 输入默认关闭；构建 LUT 需要整个 df（要派生 mask_path 列），所以放到末尾
-        self.use_mask = bool(use_mask)
+        # 模态：给了 modalities 就以它为准；use_mask 只是没给 modalities 时的旧别名
+        if modalities is None:
+            self.modalities = frozenset(
+                {"image", "audio"} | ({"mask"} if use_mask else set())
+            )
+        else:
+            self.modalities = frozenset(modalities)
+            # use_mask 的默认值是 False，不能据此判“矛盾”；只有显式要求 mask 才算冲突
+            if use_mask and "mask" not in self.modalities:
+                raise ValueError(
+                    f"use_mask=True 但 modalities={sorted(self.modalities)} 不含 mask："
+                    "mask 是否加载只由 modalities 决定"
+                )
+        # mask 输入开关就是「模态里有 mask」：mask 是 image 的后 4 通道，构建 LUT 需要
+        # 整个 df（要派生 mask_path 列），所以真正的初始化放到末尾
+        self.use_mask = "mask" in self.modalities
         self.mask_values = list(mask_values) if mask_values else None
         self._mask_lut = None
         # 几何支线：几何量由 mask 推出，没有 mask 就没有输入，配置冲突必须早失败
         self.geometry_cfg = None
         if geometry_cfg is not None and not self.use_mask:
             raise ValueError(
-                "geometry_cfg 需要 use_mask=True（几何量由器官 mask 推出）；"
-                "请同时打开 data.train_mask / data.eval_mask"
+                "geometry_cfg 需要模态里含 mask（几何量由器官 mask 推出）；"
+                "请把 mask 加进 data.modalities 的对应阶段"
             )
 
         # Normalize aug config: bool → dict for backward compat
@@ -153,7 +193,8 @@ class USCAnnot16Dataset(Dataset):
             grouped = self.df.groupby(["subject", "task"])["frame_idx"]
             self._max_frame = grouped.max().to_dict()
 
-        # Drop boundary samples so a full image window always fits in [0, max_frame].
+        # 丢弃窗口越界的首尾帧：图像窗口要能凑齐 T 帧。判据只能是 window_frames，
+        # 与模态无关——否则 audio-only 与 image-only 的帧集合不同，指标无法逐帧对照
         if self.window_frames > 1:
             half = self._half
             keys = list(zip(self.df["subject"], self.df["task"]))
@@ -555,32 +596,39 @@ class USCAnnot16Dataset(Dataset):
         return segment
 
     # ------------------------------------------------------------------
-    # Random time shift (image + audio)
+    # Random time shift（图像窗口中心 + 音频 roll 量）
     # ------------------------------------------------------------------
-    def _apply_random_shift(self, row, audio_segment):
-        """Randomly shift the whole window (image window center + audio by roll).
-        Returns (shifted_center_frame_idx, audio_segment)."""
+    def _sample_shift(self, row) -> tuple[int, int]:
+        """采样时间平移，返回 ``(平移后的窗口中心帧号, 音频 roll 采样点数)``。
+
+        Args:
+            row: DataFrame 的一行，需含 ``subject`` / ``task`` / ``frame_idx``。
+
+        Returns:
+            ``center_idx`` 是图像 / mask / 几何窗口的中心帧；``shift_samples`` 是音频需要
+            roll 的采样点数（可为负，0 表示不平移）。
+
+        Note:
+            无论本 loader 是否加载音频都会调用：随机数消费位置固定，音频开关不能改变
+            图像窗口的平移序列。``random_time_shift <= 0`` 时不消费随机数（与旧实现一致）。
+        """
         frame_idx = int(row["frame_idx"])
         max_f = self._max_frame.get((row["subject"], row["task"]), frame_idx)
         half = self._half
+        # 平移后窗口仍须落在 [0, max_frame] 内，可移动范围被 half 夹住
         lo = half
         hi = max_f - half
 
         max_shift_frames = self.aug_cfg.get("random_time_shift", 0)
         if max_shift_frames <= 0:
-            return frame_idx, audio_segment
+            return frame_idx, 0
 
         delta_t = random.randint(-max_shift_frames, max_shift_frames)
         new_frame_idx = min(max(frame_idx + delta_t, lo), hi)
-        if new_frame_idx == frame_idx:
-            return frame_idx, audio_segment
-
-        # --- Audio shift: roll the waveform by the applied frame shift ---
         applied = new_frame_idx - frame_idx
+        # 一帧对应 sr/fps 个采样点；取整避免逐帧累积偏差
         shift_samples = int(round(applied * self.target_sample_rate / self.fps))
-        audio_segment = torch.roll(audio_segment, shifts=shift_samples)
-
-        return new_frame_idx, audio_segment
+        return new_frame_idx, shift_samples
 
     # ------------------------------------------------------------------
     # VTLP: Vocal Tract Length Perturbation
@@ -648,41 +696,49 @@ class USCAnnot16Dataset(Dataset):
         return len(self.df)
 
     def __getitem__(self, idx):
-        """取一帧样本：图像窗口 + 音频窗口 + 四头标签，``use_mask=True`` 时图像带 mask 通道。
+        """取一帧样本：只加载 ``modalities`` 请求的模态 + 四头标签。
 
         Args:
             idx: DataFrame 行号，取值 ``[0, len(self.df))``；行内提供 image_path /
                 audio_path / frame_idx 与 18 个标签列。
 
         Returns:
-            字典，键 ``image``/``audio``/``manner``/``place``/``voicing``/``vowel_backness``。
-            ``image`` 在 ``use_mask=False`` 时为 ``[C,H,W]``（单帧）或 ``[T,C,H,W]``，
-            ``use_mask=True`` 时 C = 3 + 4（后 4 通道是器官 one-hot）；place / voicing
-            在 silence/vowel 帧上是 ``-100``（CE 忽略值）。启用 ``geometry_cfg`` 时额外多
-            一个键 ``geometry``（``[T, 48]`` 逐帧几何量）；否则键集合与改动前相同。
+            字典，``labels`` / ``subject`` / ``task`` / ``frame`` / ``frame_idx`` 恒定存在，
+            另有：
+
+            - ``image``（请求 image 时）：``[C,H,W]``（单帧）或 ``[T,C,H,W]``；请求 mask 时
+              C = 3 + 4（后 4 通道是器官 one-hot）；
+            - ``audio``（请求 audio 时）：居中截取的波形窗口 ``[num_samples]``；
+            - ``geometry``（启用几何支线时）：``[T, 48]`` 逐帧几何量。
+
+            place / voicing 在 silence/vowel 帧上是 ``-100``（CE 忽略值）。
 
         Note:
-            音频始终真实解码并做 VTLP / pitch_shift / 时间平移，mask 模式也不例外：
-            以后要做图像+音频+mask 三模态同时训练时，三者来自同一帧、走同一条数据路径，
-            不能因为“本流水线用不到音频”就返回零张量。
+            未请求的模态不会出现在返回值里，训练循环误访问即 ``KeyError``；只请求 audio
+            时完全不读图像文件，只请求 image 时完全不解码波形。
         """
         row = self.df.iloc[idx]
-
-        image_path = row["image_path"]
-        audio_path = row["audio_path"]
         frame_idx = int(row["frame_idx"])
 
-        # ── 音频：解码 + 两条增强（VTLP → pitch_shift），与 mask 开关无关 ──
-        audio_segment = self._load_audio_segment(audio_path, frame_idx)
-        audio_segment = self._apply_vtlp(audio_segment)
-        audio_segment = self._apply_pitch_shift(audio_segment)
+        # ── 音频：未请求就完全不解码，省掉 load + 重采样 + VTLP/pitch 两次增强 ──
+        audio_segment = None
+        if "audio" in self.modalities:
+            audio_segment = self._load_audio_segment(row["audio_path"], frame_idx)
+            audio_segment = self._apply_vtlp(audio_segment)
+            audio_segment = self._apply_pitch_shift(audio_segment)
 
-        # ── Random time shift augmentation (image + audio) ──
-        # 平移后的 ``center_idx`` 同时决定音频 roll 量与图像/mask 窗口中心，保证三者对齐；
-        # mask 模式下由 _load_image_mask_window 用同一个 center_idx 读图和 mask
-        center_idx, audio_segment = self._apply_random_shift(row, audio_segment)
+        # ── 时间平移：无条件采样（随机数消费与模态无关），只把 roll 施加到音频 ──
+        # center_idx 同时决定音频 roll 量与图像 / mask / 几何窗口中心，保证三者对齐
+        center_idx, shift_samples = self._sample_shift(row)
+        if audio_segment is not None and shift_samples:
+            audio_segment = torch.roll(audio_segment, shifts=shift_samples)
 
-        image = self._load_image_window(row, center_idx)
+        # ── 图像（含 mask 通道）与几何量：几何量只读 mask，不依赖 image ──
+        image = (
+            self._load_image_window(row, center_idx)
+            if "image" in self.modalities
+            else None
+        )
         # 几何量与图像共用同一个 center_idx：几何窗口与图像窗口必须是同一批帧
         geometry = (
             self._load_geometry_window(row, center_idx)
@@ -719,15 +775,17 @@ class USCAnnot16Dataset(Dataset):
         }
 
         sample = {
-            "image": image,
-            "audio": audio_segment,
             "labels": labels,
             "subject": row["subject"],
             "task": row["task"],
             "frame": f"frame_{frame_idx:04d}",
             "frame_idx": frame_idx,
         }
+        if image is not None:
+            sample["image"] = image
+        if audio_segment is not None:
+            sample["audio"] = audio_segment
         if geometry is not None:
-            # 只有显式启用几何支线时才多这个键：普通流水线的 batch 内容与改动前一致
+            # 只有显式启用几何支线时才多这个键
             sample["geometry"] = geometry
         return sample

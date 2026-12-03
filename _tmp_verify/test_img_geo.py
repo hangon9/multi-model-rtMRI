@@ -432,7 +432,7 @@ def test_window_alignment(csv_path: Path, root: Path) -> None:
             geometry_cfg=config["model"]["geometry"],
         )
     except ValueError as exc:
-        assert "use_mask" in str(exc), f"错误信息应提示 use_mask：{exc}"
+        assert "modalities" in str(exc), f"错误信息应提示 modalities：{exc}"
     else:
         raise AssertionError("geometry_cfg 配 use_mask=False 时必须抛 ValueError")
     print("[PASS] T4 窗口对齐：几何量与图像同为 0..10 帧，11 帧互不相同")

@@ -433,7 +433,7 @@ class GeometryOnlyClassifier(nn.Module):
         if geometry is None:
             raise ValueError(
                 "GeometryOnlyClassifier 需要 batch['geometry']；请检查 "
-                "model.geometry.mode 与 data.train_mask / data.eval_mask 是否一致"
+                "model.geometry.mode 与 data.modalities 是否一致（三阶段都要含 mask）"
             )
         geometry = apply_geo_mode(geometry, self.geo_mode)
 

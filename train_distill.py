@@ -23,7 +23,11 @@ import torch
 import yaml
 from tqdm import tqdm
 
-from data.splits import create_dataloader, make_train_test_split
+from data.splits import (
+    check_pipeline_modalities,
+    create_dataloader,
+    make_train_test_split,
+)
 from src.losses.distill_loss import DistillLoss
 from src.models.img_only_model import ImageMultiheadClassifier
 from src.models.multi_distill_teacher import (
@@ -239,7 +243,7 @@ def teacher_agreement(model, teacher, loader, device) -> float:
     Args:
         model: 学生模型。
         teacher: :class:`MultiDistillTeacher`。
-        loader: 验证 dataloader。
+        loader: 带音频的验证 dataloader（``modalities={"image", "audio"}`` 覆盖建出）。
         device: 计算设备。
 
     Returns:
@@ -329,6 +333,13 @@ def main() -> None:
     log_model_params(logger, "ImageMultiheadClassifier", model_params)
     _log_distill_settings(logger, distill_cfg, model_params, run_folds, num_epochs, seed)
 
+    # 蒸馏：教师需要音频（只在训练期），学生与推理都只用图像
+    check_pipeline_modalities(
+        config,
+        {"train": {"image", "audio"}, "val": {"image"}, "eval": {"image"}},
+        "train_distill.py",
+    )
+
     train_val_df, _test_sets = make_train_test_split(config)
     logger.info(f"train_val 帧数: {len(train_val_df)}")
     checkpoint_dir = Path(config["paths"]["checkpoint_dir"])
@@ -351,10 +362,24 @@ def main() -> None:
         val_df = train_val_df.iloc[val_idx].reset_index(drop=True)
         logger.info(f"Train samples: {len(train_df)}, Val samples: {len(val_df)}")
 
-        train_loader = create_dataloader(train_df, config, train=True)
+        train_loader = create_dataloader(train_df, config, train=True, phase="train")
         # 验证集固定种子全局打乱，种子与折内其它随机性同源（data.seed + fold_id）
+        val_df_shuffled = shuffle_val_dataframe(val_df, seed + fold_id)
         val_loader = create_dataloader(
-            shuffle_val_dataframe(val_df, seed + fold_id), config, train=False
+            val_df_shuffled, config, train=False, phase="val"
+        )
+        # 教师一致率诊断要看音频，而 val 通常只声明了 image：同一份已打乱的 df 再建一个
+        # 带音频的 loader，保证两边样本顺序一致；不开诊断时为 None
+        agreement_loader = (
+            create_dataloader(
+                val_df_shuffled,
+                config,
+                train=False,
+                phase="val",
+                modalities={"image", "audio"},
+            )
+            if distill_cfg.get("eval_agreement", False)
+            else None
         )
 
         # 每折一个教师：第 j 折学生只用第 j 折教师，避免验证 subject 泄露。
@@ -469,7 +494,7 @@ def main() -> None:
                 )
                 if distill_cfg.get("eval_agreement", False):
                     val_log["agree_manner"] = teacher_agreement(
-                        model, teacher, val_loader, device
+                        model, teacher, agreement_loader, device
                     )
 
                 logger.log_metrics(

@@ -27,7 +27,7 @@ from data.splits import (
     create_dataloader,
     create_timit_dataloader,
     make_timit_test_set,
-    resolve_use_mask,
+    resolve_modalities,
 )
 
 
@@ -578,31 +578,54 @@ def _load_state(model: nn.Module, state_dict: dict, model_family: str) -> None:
     model.load_state_dict(matched, strict=True)
 
 
-def _require_eval_mask(config: dict, model_family: str, checkpoint_path) -> None:
-    """校核 ``image_mask`` 族在评估期真的会拿到 mask（或其衍生的几何量）。
+#: 各族在评估期真正需要的模态；缺一个就建不了 loader / forward 会缺键
+_FAMILY_REQUIRED_MODALITIES: dict[str, set[str]] = {
+    "image": {"image"},
+    # 含 E2 / G0：几何量由 mask 推出，评估期也必须读到 mask
+    "image_mask": {"image", "mask"},
+    "image_organ": {"image"},
+    "audio": {"audio"},
+    # 音频只是训练期教师，推理只用图像分支
+    "contrastive": {"image"},
+    "multimodal_fusion": {"image", "audio"},
+}
+
+
+def _require_eval_modalities(config: dict, model_family: str, checkpoint_path) -> None:
+    """校核评估期要加载的模态：必需的一个不能少，多出来的告警。
 
     Args:
         config: checkpoint 内嵌配置。
-        model_family: 模型族标签；非 ``image_mask`` 时直接返回。
-        checkpoint_path: 仅用于错误信息，便于定位是哪个 ckpt 的配置不对。
+        model_family: 模型族标签；未知族放行（由 ``_forward`` 兜底）。
+        checkpoint_path: 仅用于错误信息，便于定位是哪个 ckpt / 配置对不上。
 
     Raises:
-        ValueError: ``image_mask`` 族的 ckpt 在评估期不读 mask 时抛出。
+        ValueError: 该族需要的模态没在 ``data.modalities.eval`` 里。
 
     Note:
-        G0（``mode: "only"``）与 E2（``mode: "fuse"``）虽然不一定把 mask 当输入通道，
-        但几何量由 mask 推出，同样要求评估期读 mask，所以这条检查对它们同样成立。
-        历史 checkpoint 只有 ``data.use_mask``，``resolve_use_mask`` 会按旧语义兼容成 true。
+        必需模态表只是“能跑”的下界（G0 / E2 靠 mask 算几何量，所以归 ``image_mask`` 族）；
+        多余的模态只告警不裁剪——配置是唯一事实来源，静默裁剪会藏起配置错误。
+        历史 checkpoint 只有 ``data.use_mask`` / ``data.eval_mask``，旧键兼容映射会还原。
     """
-    if model_family != "image_mask":
+    need = _FAMILY_REQUIRED_MODALITIES.get(model_family)
+    if need is None:
         return
 
-    if not resolve_use_mask(config["data"], "eval"):
+    got = resolve_modalities(config["data"], "eval")
+    missing = frozenset(need) - got
+    if missing:
         raise ValueError(
-            f"{checkpoint_path} 属于 image_mask 族，模型输入需要器官 mask 通道"
-            "（或由 mask 推出的几何量），但 ckpt 配置里的 data.eval_mask 为 false"
-            "（dataloader 只会给 3 通道图像，也不会有 geometry 键）。"
-            "请把 data.eval_mask 置为 true 后重新评估。"
+            f"{checkpoint_path} 属于 {model_family} 族，评估需要模态 {sorted(missing)}，"
+            f"但 data.modalities.eval 只有 {sorted(got)}（dataloader 不会产出对应键）。"
+            f"请把它加进 data.modalities.eval，例如 eval: "
+            f"[{', '.join(sorted(got | frozenset(need)))}]"
+        )
+
+    extra = got - frozenset(need)
+    if extra:
+        print(
+            f"[inference] data.modalities.eval 含模型用不到的 {sorted(extra)}："
+            "评估会白读这些模态，建议从配置里去掉"
         )
 
 
@@ -686,7 +709,7 @@ def _forward(
         # image_mask 族（含 G0 / E2）的 mask 已经在 image 张量里（数据层拼好的 [B,T,3+4,H,W]），
         # 因此与 image 族同一路调用；不能只传 3 通道灰度图，模型会因通道数不符而报错。
         # image_organ 族反过来：训练期可能给 7 通道，模型内部只取前 3 通道，评估期
-        # eval_mask=false 时给 3 通道，两种情况输出相同。
+        # data.modalities.eval 不含 mask 时给 3 通道，两种情况输出相同。
         # geometry 键只在 model.geometry.mode != "none" 时存在（数据层按 ckpt config 决定）：
         # 存在就传（G0 / E2），不存在就不传（E1 / 普通图像流水线）；「是否需要几何量」由模型
         # 自己判断（G0 与 fused 模型都会在缺键时报错）。
@@ -842,9 +865,14 @@ def run_inference(
     keys dropped, missing keys still fatal) — see :func:`_load_state`.
     ``mode == "timit"`` 走 ``create_timit_dataloader``（TIMIT 的取邻帧规则与 USC-16
     不同，交给 ``create_dataloader`` 会把多帧窗口退化成重复中心帧）。
-    ``image_mask`` 族要求 ckpt 内嵌 config 的 ``data.eval_mask`` 为 ``true``（历史 ckpt
-    的 ``data.use_mask`` 也兼容），否则在建模后、建 dataloader 前就抛 ``ValueError``
-    ——见 :func:`_require_eval_mask`；其它族按 ``data.eval_mask`` 自然决定要不要 mask 通道。
+    ``image_mask`` 族要求 ckpt 内嵌 config 的 ``data.modalities.eval`` 含 ``mask``（历史 ckpt
+    的 ``data.eval_mask`` / ``data.use_mask`` 也兼容），否则在建模后、建 dataloader 前就抛
+    ``ValueError``——见 :func:`_require_eval_modalities`；其余族同理按族查必需模态。
+
+    Note
+    ────
+    ``data.modalities.eval`` 是评估期加载什么模态的唯一依据：图像族的 ckpt
+    （image / contrast / distill / img_organ）在该阶段不请求 audio 时，数据层完全不会解码波形。
     """
     checkpoint_path = Path(checkpoint_path)
     device_obj = torch.device(
@@ -869,8 +897,8 @@ def run_inference(
     _load_state(model, ckpt["model_state_dict"], model_family)
     model.eval()
 
-    # mask 族：模型把 mask 当输入，评估数据必须先确认带 mask（早于建 dataloader 报错）
-    _require_eval_mask(config, model_family, checkpoint_path)
+    # 模态：模型族需要的键必须在 data.modalities.eval 里（早于建 dataloader 报错）
+    _require_eval_modalities(config, model_family, checkpoint_path)
 
     # mask 族：载入权重之后再设诊断开关（只影响 forward，不改变参数）
     if model_family == "image_mask":
@@ -896,7 +924,8 @@ def run_inference(
     if mode == TIMIT_MODE:
         test_loader = create_timit_dataloader(test_df, config)
     else:
-        test_loader = create_dataloader(test_df, config, train=False)
+        # 评估阶段显式传 eval：训练期验证集走 phase="val"，两者模态可以不同
+        test_loader = create_dataloader(test_df, config, train=False, phase="eval")
     n_frames_in_df = len(test_df)
     # 多帧窗口会在数据集构造时丢首尾边界帧；把两个数都带进 meta，便于核对 samples 差值来源
     n_frames_evaluated = len(test_loader.dataset)

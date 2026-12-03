@@ -9,10 +9,9 @@
 3. 验证期额外算每个器官的 Dice（只看前 ``train.seg_eval_batches`` 个 batch；验证集已在
    ``shuffle_val_dataframe`` 里全局打乱，取前几批就是随机子集）。
 
-mask 的读取口径：``data.train_mask: true`` + ``data.eval_mask: false``。训练脚本建的两个
-loader 都按训练口径读 GT mask（验证 loader 显式传 ``use_mask=train_mask``，因为
-``create_dataloader(train=False)`` 默认跟 ``eval_mask`` 走），推理入口按 ``eval_mask``
-只给 3 通道图像——模型本身只取前 3 通道，两条路径逐元素同构。
+mask 的读取口径：``data.modalities.train`` / ``data.modalities.val`` 含 ``mask``，``.eval`` 不含。
+训练与验证 loader 都读 GT mask（val 靠 ``phase="val"``，缺省继承 train），推理入口按
+``data.modalities.eval`` 只给 3 通道图像——模型本身只取前 3 通道，两条路径逐元素同构。
 
 不 import `img_mask_model.py` / `train_img_mask.py`：那是 oracle（推理也用真值 mask）的
 不可部署上界，与本流水线是两条独立实验线。
@@ -28,7 +27,12 @@ import torch.nn.functional as F
 from torch.optim import AdamW
 from tqdm import tqdm
 
-from data.splits import create_dataloader, make_train_test_split, resolve_mask_flags
+from data.splits import (
+    check_pipeline_modalities,
+    create_dataloader,
+    make_train_test_split,
+    resolve_modalities,
+)
 from src.models.img_organ_model import (
     DEFAULT_ORGAN_EPS,
     DEFAULT_ORGAN_NAMES,
@@ -250,7 +254,8 @@ def segmentation_targets(image):
         ``cross_entropy`` 的目标与 Dice 的 GT。
 
     Raises:
-        ValueError: 通道数不足 ``3 + 1`` 时抛出（说明配置没开 ``train_mask`` 或 ``mask_values``
+        ValueError: 通道数不足 ``3 + 1`` 时抛出（说明配置里 train/val 阶段没请求 ``mask``
+            或 ``mask_values`` 写错）
             长度不对，早失败胜过训完才发现分割损失是空的）。
 
     Note:
@@ -264,7 +269,8 @@ def segmentation_targets(image):
     mask_channels = image.shape[2] - 3
     if mask_channels < 1:
         raise ValueError(
-            f"输入通道数 {image.shape[2]} 不足 3+1：img_organ 训练需要 data.train_mask=true，"
+            f"输入通道数 {image.shape[2]} 不足 3+1：img_organ 训练需要 data.modalities 的 "
+            "train/val 含 mask，"
             "后 4 个通道是器官 one-hot"
         )
 
@@ -542,8 +548,8 @@ def evaluate_segmentation(
 
     Note:
         这是**监控**指标，不参与选模：选模仍是验证集四头 macro-F1 的未加权平均（与其它
-        流水线统一）。验证集带 GT mask 的前提是 ``data.train_mask: true`` 且验证 loader 显式
-        传了 ``use_mask``（见 ``main``）。
+        流水线统一）。验证集带 GT mask 的前提是 ``data.modalities.val`` 含 ``mask``（缺省继承
+        train）。
 
         训练期日志里的 ``seg_dice``（无后缀）是**软** Dice，只用来看损失趋势；这里的是
         ``argmax`` 后的**硬** Dice，两者不可混着比（名字也不同，以免读图时误判）。
@@ -634,13 +640,16 @@ def main():
             "请留空（多任务）或改用 manner/place/voicing。"
         )
 
-    # 本流水线训练必须读 GT mask；评估入口不需要（推理只用图像），所以 eval_mask 应当为 false
-    train_mask, eval_mask = resolve_mask_flags(data_cfg)
-    if not train_mask:
-        raise ValueError(
-            "train_img_organ.py 要求 data.train_mask=true（训练期用 GT mask 做分割监督）；"
-            "想跑纯图像基线请用 train_img_baseline.py"
-        )
+    # 训练与验证都要 GT mask（分割监督 + 硬 Dice），推理只用图像：三者就是模态声明
+    check_pipeline_modalities(
+        config,
+        {
+            "train": {"image", "mask"},
+            "val": {"image", "mask"},
+            "eval": {"image"},
+        },
+        "train_img_organ.py",
+    )
 
     seg_cfg = _read_seg_cfg(config)
     seg_dice_weight = seg_cfg["seg_dice_weight"]
@@ -689,8 +698,11 @@ def main():
         f"names={list(model_params['organ_names'])}"
     )
     logger.info(
-        f"Mask 口径: train_mask={train_mask} / eval_mask={eval_mask}"
-        "（训练与验证都按训练口径读 mask；推理入口按 eval_mask）"
+        "Modalities: "
+        + ", ".join(
+            f"{phase}={sorted(resolve_modalities(data_cfg, phase))}"
+            for phase in ("train", "val", "eval")
+        )
     )
     logger.info(
         f"Seg loss: lambda_seg={lambda_seg} seg_dice_weight={seg_dice_weight} "
@@ -725,14 +737,13 @@ def main():
         val_df = train_val_df.iloc[val_idx].reset_index(drop=True)
         logger.info(f"Train samples: {len(train_df)}, Val samples: {len(val_df)}")
 
-        # val loader 的 train=False 默认跟 eval_mask 走，而验证集要 GT mask（算 Dice），
-        # 所以显式把训练口径传下去
-        train_loader = create_dataloader(train_df, config, train=True)
+        # val 走 data.modalities.val（本流水线声明了 mask，分割 Dice 才能算）
+        train_loader = create_dataloader(train_df, config, train=True, phase="train")
         val_loader = create_dataloader(
             shuffle_val_dataframe(val_df, seed + fold_id),
             config,
             train=False,
-            use_mask=train_mask,
+            phase="val",
         )
 
         # ---- model ----

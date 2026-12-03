@@ -36,7 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from data.splits import create_dataloader  # noqa: E402
 from src.eval.inference import (  # noqa: E402
     MODEL_FAMILY_ALIASES,
-    _require_eval_mask,
+    _require_eval_modalities,
     _resolve_model_family,
     run_inference,
 )
@@ -468,7 +468,7 @@ def test_segmentation_targets() -> None:
     try:
         segmentation_targets(torch.zeros(1, 1, 3, 4, 4))
     except ValueError as exc:
-        assert "train_mask" in str(exc), f"错误信息应提示 train_mask：{exc}"
+        assert "modalities" in str(exc), f"错误信息应提示 modalities：{exc}"
     else:
         raise AssertionError("没有 mask 通道时必须抛 ValueError")
     print("[PASS] T7 类别图还原（含背景）且缺 mask 通道时报错")
@@ -582,15 +582,17 @@ def test_config_and_inference(root: Path) -> None:
     oracle = _resolve_model_family({"experiment_name": "img_mask_oracle_ResNet50"}, ckpt_path)
     assert oracle == "image_mask", f"oracle 名字仍应判成 image_mask，实际 {oracle}"
 
-    # image_organ 不需要 eval_mask（推理只给 3 通道），这条校验不能拦它
-    _require_eval_mask(config, "image_organ", ckpt_path)
+    # image_organ 评估只需 image（推理只给 3 通道），这条校验不能拦它
+    _require_eval_modalities(config, "image_organ", ckpt_path)
 
-    # 评估口径的 dataloader 不读 mask（eval_mask=false）
+    # 训练 / 评估的模态声明不同：训练读 mask（分割监督 + Dice），推理只用图像
     df = pd.read_csv(root / "DataFrame-annot-16.csv")
-    eval_loader = create_dataloader(df, config, train=False)
+    eval_loader = create_dataloader(df, config, train=False, phase="eval")
     assert eval_loader.dataset.use_mask is False, "评估 loader 不应读 mask"
-    train_loader = create_dataloader(df, config, train=True)
+    train_loader = create_dataloader(df, config, train=True, phase="train")
     assert train_loader.dataset.use_mask is True, "训练 loader 应读 mask"
+    val_loader = create_dataloader(df, config, train=False, phase="val")
+    assert val_loader.dataset.use_mask is True, "验证 loader 按 train 口径读 mask"
 
     # 端到端：存一个真 ckpt 再走 run_inference（严格加载 + 3 通道推理）
     torch.manual_seed(0)
@@ -639,7 +641,10 @@ def test_train_step_integration(root: Path) -> None:
     assert abs(organ_group["lr"] - 1e-3) < 1e-12, f"organ 组学习率应取 lr_organ，实际 {organ_group['lr']}"
 
     df = pd.read_csv(root / "DataFrame-annot-16.csv")
-    loader = create_dataloader(df.head(4).reset_index(drop=True), config, train=True, use_mask=True)
+    loader = create_dataloader(
+        df.head(4).reset_index(drop=True), config, train=True, phase="train",
+        modalities={"image", "mask"},
+    )
     criterion = build_loss_from_config(config, torch.device("cpu"))
     scheduler = torch.optim.lr_scheduler.OneCycleLR(
         optimizer, max_lr=[g["lr"] for g in optimizer.param_groups],

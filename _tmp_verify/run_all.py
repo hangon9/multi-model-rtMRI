@@ -39,8 +39,9 @@ TEST_SCRIPTS = (
     "test_timit_prepare.py",
     "test_timit_loader.py",
     "test_eval_timit_smoke.py",
-    # mask 开关（train_mask / eval_mask）与 img_mask_oracle 的模型 / 评估接入（假数据，CPU）
-    "test_mask_flags.py",
+    # 模态按需加载（data.modalities）：解析 / 帧集合 / 按需 I/O / 评估端模态表（假数据，CPU）
+    "test_modalities.py",
+    # img_mask_oracle 的模型 / 评估接入（假数据，CPU）
     "test_img_mask.py",
     # img_geo（纯几何量）：几何量本身 + 模型 / 循环 / 推理接入（假数据，CPU）
     "test_img_geo.py",

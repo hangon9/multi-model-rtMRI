@@ -38,7 +38,12 @@ import torch
 from torch.optim import AdamW
 from tqdm import tqdm
 
-from data.splits import make_train_test_split, create_dataloader, resolve_mask_flags
+from data.splits import (
+    check_pipeline_modalities,
+    create_dataloader,
+    make_train_test_split,
+    resolve_modalities,
+)
 from src.eval.f1 import (
     collect_predictions_for_f1,
     finalize_f1_scores,
@@ -442,22 +447,16 @@ def main():
             "请留空（多任务）或改用 manner/place/voicing。"
         )
 
-    # 本脚本只服务 oracle 实验（训练与推理都把真值 mask 当模型输入）：两个开关都得打开，
-    # 配错了早失败胜过训完才发现。历史配置只写 data.use_mask=true 时 resolve_mask_flags
-    # 会按旧语义兼容成 (True, True)
-    train_mask, eval_mask = resolve_mask_flags(data_cfg)
-    if not (train_mask and eval_mask):
-        raise ValueError(
-            "train_img_mask.py 要求 data.train_mask=true 且 data.eval_mask=true"
-            "（oracle 在推理期也把真值 mask 当输入）；"
-            f"当前 train_mask={train_mask} / eval_mask={eval_mask}。"
-            "想跑纯图像基线请用 train_img_baseline.py"
-        )
-    mask_values = data_cfg.get("mask_values")
-    if not mask_values or len(mask_values) != 4:
-        raise ValueError(
-            f"data.mask_values 必须是 4 个器官灰度值，实际得到: {mask_values!r}"
-        )
+    # 本脚本只服务 oracle 实验：三阶段都把真值 mask 当模型输入（几何量也由 mask 推出）
+    check_pipeline_modalities(
+        config,
+        {
+            "train": {"image", "mask"},
+            "val": {"image", "mask"},
+            "eval": {"image", "mask"},
+        },
+        "train_img_mask.py",
+    )
 
     model_params = resolve_mask_model_params(config, classification_task)
     geometry_cfg = model_params["geometry"]
@@ -483,7 +482,14 @@ def main():
         f"unseen_task_types={data_cfg.get('unseen_task_types')}"
     )
     logger.info(
-        f"Mask 输入：mask_values={mask_values}（顺序即 one-hot 通道顺序）、"
+        "Modalities: "
+        + ", ".join(
+            f"{phase}={sorted(resolve_modalities(data_cfg, phase))}"
+            for phase in ("train", "val", "eval")
+        )
+    )
+    logger.info(
+        f"Mask 输入：mask_values={data_cfg.get('mask_values')}（顺序即 one-hot 通道顺序）、"
         f"mask_channels={model_params['mask_channels']}、"
         f"lr_image_mask={train_cfg.get('lr_image_mask', train_cfg.get('lr_classifier'))}"
     )
@@ -547,9 +553,13 @@ def main():
         val_df = train_val_df.iloc[val_idx].reset_index(drop=True)
         logger.info(f"Train samples: {len(train_df)}, Val samples: {len(val_df)}")
 
-        train_loader = create_dataloader(train_df, config, train=True)
+        train_loader = create_dataloader(train_df, config, train=True, phase="train")
+        # 验证集固定种子全局打乱；phase="val" 读 data.modalities.val
         val_loader = create_dataloader(
-            shuffle_val_dataframe(val_df, seed + fold_id), config, train=False
+            shuffle_val_dataframe(val_df, seed + fold_id),
+            config,
+            train=False,
+            phase="val",
         )
 
         # ---- model ----

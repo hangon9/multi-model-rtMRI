@@ -244,7 +244,7 @@ class ImageMaskMultiheadClassifier(nn.Module):
         if channels != expected:
             raise ValueError(
                 f"输入通道数 {channels} 与 3+mask_channels={expected} 不一致；"
-                "请检查 data.train_mask / data.eval_mask / data.mask_values "
+                "请检查 data.modalities（train/val/eval 是否含 mask）/ data.mask_values "
                 "与 model.image_encoder.mask_channels"
             )
 
@@ -271,7 +271,7 @@ class ImageMaskMultiheadClassifier(nn.Module):
             if geometry is None:
                 raise ValueError(
                     "model.geometry.mode == \"fuse\" 需要 batch['geometry']；"
-                    "请检查 model.geometry.mode 与 data.train_mask / data.eval_mask 是否一致"
+                    "请检查 model.geometry.mode 与 data.modalities 是否一致（三阶段都要含 mask）"
                 )
             geo_vec = self.geometry(apply_geo_mode(geometry, self.geo_mode))
             pooled = pooled + self.geo_fusion(geo_vec)

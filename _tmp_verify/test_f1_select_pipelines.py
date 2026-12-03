@@ -277,7 +277,7 @@ def test_img_main_selects_on_f1():
             train_img_baseline.evaluate,
         )
         train_img_baseline.make_train_test_split = lambda cfg: _make_fake_split()
-        train_img_baseline.create_dataloader = lambda df, cfg, train=True: _StubTrainLoader()
+        train_img_baseline.create_dataloader = lambda df, cfg, train=True, **kw: _StubTrainLoader()
         train_img_baseline.ImageMultiheadClassifier = _StubTrainModel
         train_img_baseline.train_one_epoch = (
             lambda *a, **k: {"loss": 1.0, "cls_loss": 1.0, "acc": {"mean": 0.5},

@@ -235,7 +235,7 @@ def test_main_runs_end_to_end_and_saves_kd_checkpoint():
         original_loader = train_distill.create_dataloader
         original_argv = sys.argv
         train_distill.make_train_test_split = lambda cfg: (_make_fake_dataframe(), {})
-        train_distill.create_dataloader = lambda df, cfg, train=True: _FakeLoader(
+        train_distill.create_dataloader = lambda df, cfg, train=True, **kw: _FakeLoader(
             _make_batches(N_TRAIN_BATCHES if train else 1)
         )
         try:

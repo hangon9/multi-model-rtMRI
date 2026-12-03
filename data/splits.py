@@ -20,17 +20,26 @@ def _get_window_frames(data_cfg: dict) -> int:
 
 
 # ---------------------------------------------------------------------------
-# 器官 mask 开关：data.train_mask / data.eval_mask
+# 模态按需加载：data.modalities
 # ---------------------------------------------------------------------------
-# 两个键分别控制「训练脚本建的 loader」与「评估入口建的 loader」是否读取器官 mask。
-# 分开的理由：img_organ 训练期要把 GT mask 当分割监督，推理期只有图像不能读 mask；
-# 而 oracle（img_mask）流水线两处都要读。旧键 data.use_mask 无法表达这层区别。
+# 三个阶段各自声明要加载的模态（image / audio / mask），loader 只为请求的模态付 I/O：
+# 图像族不解码音频、音频族不读 PNG、推理端不多读 GT mask。未请求的模态不会出现在
+# batch 里，误访问即 KeyError。历史 config 只写 data.train_mask / data.eval_mask
+# （或更早的 data.use_mask）时按旧语义还原，见 _resolve_legacy_modalities。
 
-#: 训练阶段读的键（train/val loader 都按它解析）
+#: data.modalities 允许的阶段键；val / eval 缺省继承 train
+PHASES = ("train", "val", "eval")
+#: 允许请求的模态；mask 是 image 的后 4 通道，不能脱离 image 单独请求
+MODALITIES = ("image", "audio", "mask")
+#: 配置键名
+MODALITIES_KEY = "modalities"
+
+# 已废弃的 mask 开关键：只出现在历史 YAML 与历史 checkpoint 的内嵌 config 里
+#: 训练与验证阶段读的键（历史语义）
 MASK_FLAG_TRAIN = "train_mask"
-#: 评估阶段读的键（inference / evaluate / TIMIT loader 按它解析）
+#: 评估阶段读的键（历史语义）
 MASK_FLAG_EVAL = "eval_mask"
-#: 已废弃的旧键：只出现在历史 YAML 与历史 checkpoint 的内嵌 config 里
+#: 更早的旧键：曾同时控制训练与评估
 MASK_FLAG_LEGACY = "use_mask"
 
 
@@ -55,6 +64,8 @@ def resolve_mask_flags(cfg_data: dict) -> tuple[bool, bool]:
         3 通道输入。新旧键混写时新键优先、旧键只告警不生效（不做隐式补齐，避免少写
         一个键仍然能跑）。``warnings`` 默认过滤器按告警位置去重，所以每进程只打印一次，
         不会在每折建 loader 时刷屏。
+
+        本函数只为兼容历史 config 保留，新代码请用 :func:`resolve_modalities`。
     """
     has_new_flag = MASK_FLAG_TRAIN in cfg_data or MASK_FLAG_EVAL in cfg_data
 
@@ -85,32 +96,184 @@ def resolve_mask_flags(cfg_data: dict) -> tuple[bool, bool]:
     )
 
 
-def resolve_use_mask(cfg_data: dict, phase: str = "train") -> bool:
-    """按阶段取 mask 开关，供建 loader 的代码调用。
+def resolve_modalities(cfg_data: dict, phase: str = "train") -> frozenset[str]:
+    """返回某阶段真正要加载的模态集合。
+
+    Args:
+        cfg_data: 完整配置的 ``data`` 块；可以是 YAML，也可以是 checkpoint 内嵌的历史
+            config（后者只有 ``train_mask`` / ``eval_mask`` 或 ``use_mask``）。
+        phase: ``"train"`` / ``"val"`` / ``"eval"``；后两者缺省继承 ``train``。
+
+    Returns:
+        ``frozenset``，元素取自 :data:`MODALITIES`。
+
+    Raises:
+        ValueError: phase 非法、``data.modalities`` 结构或取值写错、请求了 ``mask``
+            但缺 ``image`` 或 ``data.mask_values`` 时抛出。
+
+    Warns:
+        FutureWarning: 只有已废弃的 mask 开关键时告警（每进程一次）。
+
+    Note:
+        几何量（``model.geometry.mode != "none"``）要求三阶段都含 ``mask``，这条校验在
+        :func:`resolve_geometry_cfg` 里做——本函数只拿得到 ``data`` 块。
+    """
+    if phase not in PHASES:
+        raise ValueError(f"phase 只能是 {list(PHASES)}，实际得到: {phase!r}")
+
+    block = cfg_data.get(MODALITIES_KEY)
+    modalities = (
+        _resolve_modalities_block(block, phase)
+        if block is not None
+        else _resolve_legacy_modalities(cfg_data, phase)
+    )
+    _validate_modalities(modalities, cfg_data, phase)
+    return modalities
+
+
+def _resolve_modalities_block(block, phase: str) -> frozenset[str]:
+    """从 ``data.modalities`` 块取某阶段的模态集合。
+
+    Args:
+        block: ``data.modalities`` 的原文（未校验的 YAML 值）。
+        phase: 目标阶段。
+
+    Returns:
+        该阶段的模态集合；``val`` / ``eval`` 缺失时继承 ``train``。
+
+    Raises:
+        ValueError: 不是映射、出现未知阶段键、缺 ``train``，或某阶段取值非法。
+    """
+    if not isinstance(block, dict):
+        raise ValueError(
+            f"data.{MODALITIES_KEY} 必须是 {{train/val/eval: [模态...]}} 的映射，"
+            f"实际得到: {block!r}"
+        )
+    unknown = [str(key) for key in block if key not in PHASES]
+    if unknown:
+        raise ValueError(
+            f"data.{MODALITIES_KEY} 出现未知阶段键 {unknown}，只允许 {list(PHASES)}"
+        )
+    if phase not in block:
+        # 单一缺省规则：没写就继承 train。train 自己缺失直接报错，避免整块写错仍静默通过
+        if phase == "train":
+            raise ValueError(
+                f"data.{MODALITIES_KEY} 必须显式给出 train，例如 train: [image]"
+            )
+        return _parse_modality_list(block["train"], f"data.{MODALITIES_KEY}.train")
+    return _parse_modality_list(block[phase], f"data.{MODALITIES_KEY}.{phase}")
+
+
+def _parse_modality_list(value, where: str) -> frozenset[str]:
+    """把配置里的模态名列表规范化成集合。
+
+    Args:
+        value: 配置原文；必须是 list/tuple，例如 ``[image, audio]``。
+        where: 出错信息里的位置描述，如 ``data.modalities.train``。
+
+    Returns:
+        模态名集合。
+
+    Raises:
+        ValueError: 不是列表、为空、含未知模态名，或含 ``mask`` 却缺 ``image``。
+    """
+    # 字符串会按字符迭代成单字母集合，必须单独拦下
+    if isinstance(value, str) or not isinstance(value, (list, tuple)):
+        raise ValueError(
+            f"{where} 必须是模态名列表（如 [image, audio]），实际得到: {value!r}"
+        )
+    if not value:
+        raise ValueError(f"{where} 不能是空列表；不需要任何模态请删掉该阶段键")
+    unknown = [token for token in value if token not in MODALITIES]
+    if unknown:
+        raise ValueError(
+            f"{where} 含未知模态名 {unknown}，只允许 {list(MODALITIES)}"
+        )
+    modalities = frozenset(value)
+    if "mask" in modalities and "image" not in modalities:
+        # mask 拼在 image 通道后面，没有 image 就没有载体
+        raise ValueError(f"{where} 含 mask 但缺 image：mask 是 image 的后 4 通道，必须一起请求")
+    return modalities
+
+
+def _validate_modalities(modalities, cfg_data: dict, phase: str) -> None:
+    """模态集合对 ``data`` 块的连带要求（早于建 loader 报错）。
+
+    Args:
+        modalities: :func:`_parse_modality_list` 的产物。
+        cfg_data: 完整配置的 ``data`` 块。
+        phase: 阶段名，只用于错误信息。
+
+    Raises:
+        ValueError: 请求了 ``mask`` 但 ``data.mask_values`` 不是 4 个灰度值。
+    """
+    if "mask" not in modalities:
+        return
+    mask_values = cfg_data.get("mask_values")
+    if not mask_values or len(mask_values) != 4:
+        raise ValueError(
+            f"data.{MODALITIES_KEY}.{phase} 请求了 mask，但 data.mask_values 须为 4 个器官"
+            f"灰度值，实际得到: {mask_values!r}"
+        )
+
+
+def _resolve_legacy_modalities(cfg_data: dict, phase: str) -> frozenset[str]:
+    """按已废弃的 mask 开关键还原模态集合（历史 config / 历史 ckpt 用）。
 
     Args:
         cfg_data: 完整配置的 ``data`` 块。
-        phase: ``"train"`` 取 ``data.train_mask``，``"eval"`` 取 ``data.eval_mask``。
+        phase: 目标阶段。
 
     Returns:
-        该阶段是否读器官 mask。
+        旧语义下的集合：``{image, audio}``，需要 mask 时再加 ``mask``。
 
-    Raises:
-        ValueError: ``phase`` 不是上面两个取值时抛出（写错了键会默默变成「不读 mask」，
-            必须响亮失败）。
+    Warns:
+        FutureWarning: 出现 ``train_mask`` / ``eval_mask`` 时告警迁移；``use_mask`` 的
+            告警由 :func:`resolve_mask_flags` 负责，这里不重复。
 
     Note:
-        这里**不做** ``train_mask or eval_mask``：评估入口只认 ``eval_mask``，否则
-        ``train_mask: true`` 的 checkpoint 在评估时又会被 OR 回 true，问题原地复现。
-        需要「本次 run 是否用到 mask 基础设施」的判定（``mask_values`` 校验、模型通道数）
-        请用 :func:`resolve_mask_flags` 自己取 OR。
+        旧配置没有 ``val`` 概念：验证 loader 历史上要么跟 ``eval_mask``，要么（img_organ）
+        被显式覆盖成 ``train_mask``。这里统一按 ``train_mask`` 还原——与 img_organ 的实际
+        行为一致，对其余流水线（``train_mask`` 全为 false）两种解析等价。
     """
+    if MASK_FLAG_TRAIN in cfg_data or MASK_FLAG_EVAL in cfg_data:
+        warnings.warn(
+            f"data.{MASK_FLAG_TRAIN} / data.{MASK_FLAG_EVAL} 已废弃：请改用 "
+            f"data.{MODALITIES_KEY} 按 train/val/eval 声明模态；当前按历史语义还原",
+            FutureWarning,
+            stacklevel=3,
+        )
     train_mask, eval_mask = resolve_mask_flags(cfg_data)
-    if phase == "train":
-        return train_mask
-    if phase == "eval":
-        return eval_mask
-    raise ValueError(f"phase 只能是 'train' 或 'eval'，实际得到: {phase!r}")
+    mask_on = train_mask if phase in ("train", "val") else eval_mask
+    return frozenset({"image", "audio"} | ({"mask"} if mask_on else set()))
+
+
+def check_pipeline_modalities(
+    config: dict, required: dict[str, set[str]], script: str
+) -> None:
+    """启动期自检：本流水线每个阶段会访问的模态必须都在配置里。
+
+    Args:
+        config: 完整配置。
+        required: ``{phase: {模态...}}``，只写该流水线真正访问的键；顺序即检查顺序。
+        script: 脚本名，仅用于错误信息（让日志一眼看出是哪个入口配错了）。
+
+    Raises:
+        ValueError: 任一阶段缺少所需模态，或 ``required`` 里的阶段名非法。
+    """
+    for phase, need in required.items():
+        if phase not in PHASES:
+            raise ValueError(
+                f"{script} 的 required 声明含未知阶段 {phase!r}，只允许 {list(PHASES)}"
+            )
+        got = resolve_modalities(config["data"], phase)
+        missing = frozenset(need) - got
+        if missing:
+            raise ValueError(
+                f"{script} 在 {phase} 阶段需要模态 {sorted(missing)}，但 data.{MODALITIES_KEY} "
+                f"只给了 {sorted(got)}；请补齐，例如 {phase}: "
+                f"[{', '.join(sorted(got | frozenset(need)))}]"
+            )
 
 
 def resolve_geometry_cfg(config: dict):
@@ -128,15 +291,24 @@ def resolve_geometry_cfg(config: dict):
     Raises:
         ValueError: ``mode`` 不是 ``none`` / ``only`` / ``fuse`` 时由
             :func:`data.mask_geometry.resolve_geometry_mode` 抛出（包括 YAML 把 ``off``
-            解析成布尔值的情形）。
+            解析成布尔值的情形）；或三阶段里有任一阶段没请求 ``mask`` 时抛出。
 
     Note:
-        几何量由 mask 推出，所以返回值非 None 时 loader 会要求 ``use_mask=True``——
-        这个校验在 ``USCAnnot16Dataset`` 构造期，不在这里重复。
+        几何量由 mask 推出，所以这里要求 ``data.modalities`` 的**三阶段**都含 ``mask``：
+        评估阶段缺 mask 就取不到几何量，模型会在 forward 里缺键报错，早失败更清楚。
+        ``USCAnnot16Dataset`` 构造期仍保留一条 ``geometry_cfg ⇒ use_mask`` 的兜底校验。
     """
     cfg = (config.get("model") or {}).get("geometry")
-    if resolve_geometry_mode(cfg) == "none":
+    mode = resolve_geometry_mode(cfg)
+    if mode == "none":
         return None
+
+    for phase in PHASES:
+        if "mask" not in resolve_modalities(config["data"], phase):
+            raise ValueError(
+                f"model.geometry.mode={mode!r} 需要三阶段都读 mask，但 "
+                f"data.{MODALITIES_KEY}.{phase} 不含 mask"
+            )
     return cfg
 
 
@@ -233,31 +405,46 @@ def create_dataloader(
     dataframe,
     config: dict,
     train=True,
-    use_mask: bool | None = None,
+    phase: str | None = None,
+    modalities=None,
 ):
     """按配置构建 USC-annot-16 的 DataLoader。
 
     Args:
         dataframe: 该划分的帧级 DataFrame（训练折 / 验证折 / 测试集）。
-        config: 完整配置；窗长、采样率、fps 取自 ``data``，batch_size / num_workers /
-            data_augment / drop_last 取自 ``train``，图像尺寸取自 ``model.image_encoder``。
+        config: 完整配置；窗长、采样率、fps / 模态取自 ``data``，batch_size /
+            num_workers / data_augment / drop_last 取自 ``train``，图像尺寸取自
+            ``model.image_encoder``。
         train: True 构建训练集（打乱 + 应用 data_augment），False 构建验证/测试集。
-        use_mask: 显式覆盖本 loader 是否读器官 mask；``None`` 时按 ``train`` 取
-            ``data.train_mask``（True）或 ``data.eval_mask``（False）。训练脚本若要
-            让验证集也带 GT mask（例如算分割 Dice），必须显式传 ``data.train_mask``，
-            因为验证 loader 的 ``train=False`` 会默认跟 ``eval_mask`` 走。
+        phase: ``"train"`` / ``"val"`` / ``"eval"``，决定读哪一块 ``data.modalities``；
+            ``None`` 时按 ``"train" if train else "eval"``（历史行为）。
+        modalities: 显式覆盖模态集合（如 ``{"image", "audio"}``）；用于校验，丢错即
+            ``ValueError``。仅诊断类 loader 需要（distill 的教师一致率），其余走配置。
 
     Returns:
-        ``torch.utils.data.DataLoader``，逐 batch 产出 ``image`` / ``audio`` / ``labels``。
+        ``torch.utils.data.DataLoader``，逐 batch 产出 ``labels`` 与请求的
+        ``image`` / ``audio``（``geometry`` 在几何支线开启时也存在）；未请求的模态
+        不会出现在 batch 里。
+
+    Raises:
+        ValueError: ``phase`` 非法、``phase`` 与 ``train`` 矛盾，或模态解析失败。
 
     Note:
         ``train.data_augment`` 同时兼容旧的布尔写法（True 等价于开 RandomAffine 加时间平移）
         与新的字典写法；``drop_last`` 仅在 train 上生效，供需要 batch 内负样本的对比学习使用。
-        是否读 mask 由 :func:`resolve_use_mask` 决定（旧键 ``data.use_mask`` 走兼容分支），
-        开关只看阶段、不看两者的 OR——详见该函数的 Note。
         ``model.geometry.mode != "none"`` 时 batch 会多一个 ``geometry`` 键（``[B, T, 48]``），
-        由 :func:`resolve_geometry_cfg` 判定；其余情况 batch 键集合不变。
+        由 :func:`resolve_geometry_cfg` 判定。
     """
+    # 阶段缺省与一致性：train=True 配 phase="val" 一律视为写错
+    if phase is None:
+        phase = "train" if train else "eval"
+    if phase not in PHASES:
+        raise ValueError(f"phase 只能是 {list(PHASES)}，实际得到: {phase!r}")
+    if (phase == "train") != bool(train):
+        raise ValueError(
+            f"train={train} 与 phase={phase!r} 矛盾：只有训练 loader 能用 phase=\"train\""
+        )
+
     cfg_data = config["data"]
     cfg_img = config["model"]["image_encoder"]
     cfg_train = config["train"]
@@ -271,11 +458,12 @@ def create_dataloader(
     window_frames = _get_window_frames(cfg_data)
     aug_raw = cfg_train.get("data_augment", False)
 
-    # mask 输入：默认按阶段解析（train → data.train_mask，val/test → data.eval_mask）；
-    # 显式传入时优先，只有「验证集也要 GT mask」的训练脚本会用到
-    if use_mask is None:
-        use_mask = resolve_use_mask(cfg_data, "train" if train else "eval")
-    use_mask = bool(use_mask)
+    # 模态：覆盖值也要走同一套校验，避免绕过 mask ⇒ image / mask_values 的约束
+    if modalities is None:
+        mods = resolve_modalities(cfg_data, phase)
+    else:
+        mods = _parse_modality_list(list(modalities), "create_dataloader 的 modalities 参数")
+        _validate_modalities(mods, cfg_data, phase)
 
     # Normalize data_augment: accept bool (backward compat) or dict (new format)
     if isinstance(aug_raw, bool):
@@ -301,8 +489,8 @@ def create_dataloader(
         cache_audio=True,
         train=train,
         data_augment=aug_cfg,
-        # mask 输入（oracle / img_organ）：默认关闭，关闭时数据集行为与旧版逐字节一致
-        use_mask=use_mask,
+        # 模态按需加载：未请求的键不会出现在 batch 里
+        modalities=mods,
         mask_values=cfg_data.get("mask_values"),
         # 几何特征（model.geometry.mode != "none"）：多返回一个 "geometry" 键
         geometry_cfg=resolve_geometry_cfg(config),
@@ -383,14 +571,15 @@ def create_timit_dataloader(dataframe, config: dict) -> DataLoader:
             ``train``——与训练时完全同源，因此 TIMIT 上的切窗口径与 USC-16 一致。
 
     Returns:
-        ``torch.utils.data.DataLoader``，逐 batch 产出 ``image`` / ``audio`` / ``labels``，
-        结构与 ``create_dataloader(..., train=False)`` 相同。
+        ``torch.utils.data.DataLoader``，逐 batch 产出 ``labels`` 与 ``data.modalities.eval``
+        请求的 ``image`` / ``audio``，结构与 ``create_dataloader(..., phase="eval")`` 相同。
 
     Note:
         音频缓存按句做 LRU（``data.timit_audio_cache_size``，默认 8 句）：TIMIT 全量 wav
-        解码后约 1GB，永久缓存会在每个 worker 里各占一份。
-        是否读 mask 固定按评估阶段解析（``data.eval_mask``）：TIMIT 只出现在评估链路，
-        因此不需要覆盖参数；oracle 流水线的历史 ckpt 靠 ``data.use_mask`` 兼容成 true。
+        解码后约 1GB，永久缓存会在每个 worker 里各占一份；eval 不请求 audio 时这条
+        路径完全不会启用（图像族评估不再付波形解码代价）。
+        模态固定按评估阶段解析（``data.modalities.eval``）：TIMIT 只出现在评估链路，
+        因此不需要覆盖参数；历史 ckpt 靠旧键兼容映射。
         ``model.geometry.mode != "none"`` 时 batch 多一个 ``geometry`` 键，与训练侧同源。
     """
     cfg_data = config["data"]
@@ -406,11 +595,9 @@ def create_timit_dataloader(dataframe, config: dict) -> DataLoader:
         label_columns=None,
         cache_audio=True,
         audio_cache_size=cfg_data.get("timit_audio_cache_size", 8),
-        # 评估时从 ckpt 内嵌 config 按评估阶段解析（data.eval_mask，旧键走兼容分支），
-        # 因此 run_inference 不需要为 mask 单独选 loader；开启时 _audit_mask_coverage
-        # 会在构造期拦截缺 mask 的被试。几何支线（mode != "none"）同样靠 ckpt 内嵌的
-        # model.geometry 启用，取帧规则由 USCTIMITDataset 的类属性自动生效。
-        use_mask=resolve_use_mask(cfg_data, "eval"),
+        # 模态按评估阶段解析；请求 mask 时 _audit_mask_coverage 会在构造期拦截缺 mask
+        # 的被试。几何支线（mode != "none"）同样靠 ckpt 内嵌的 model.geometry 启用。
+        modalities=resolve_modalities(cfg_data, "eval"),
         mask_values=cfg_data.get("mask_values"),
         geometry_cfg=resolve_geometry_cfg(config),
     )
