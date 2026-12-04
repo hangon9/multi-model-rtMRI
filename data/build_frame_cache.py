@@ -50,6 +50,7 @@ import numpy as np
 from data.frame_cache import (
     AUDIO_FILE,
     CACHE_MODALITIES,
+    GEOMETRY_FILE,
     IMAGE_FILE,
     IMAGE_PRESENT_FILE,
     INDEX_NAME,
@@ -61,11 +62,20 @@ from data.frame_cache import (
     decode_mono_resampled,
     frame_key,
     read_image_u8,
+    read_mask_ids,
     read_mask_u8,
+)
+from data.mask_geometry import (
+    DEFAULT_DIST_TOPK,
+    STATIC_DIM,
+    VALID_DIM,
+    frame_geometry,
 )
 
 #: 构建期音频临时文件目录名（位于 ``<out>.building/`` 内，重命名前删除）
 _AUDIO_TMP_DIR = "_audio_tmp"
+#: 几何量每帧维数（static 22 + valid 4）；写到 meta 供读取端校验
+GEOMETRY_DIM = STATIC_DIM + VALID_DIM
 #: 进度打印间隔（句数）：太密会淹没日志，太疏看不出卡住
 _PROGRESS_EVERY = 25
 #: ``--verify`` 默认抽检种子；固定值让「同一缓存重跑抽检」结果可复现
@@ -126,7 +136,7 @@ def _list_frames(directory: Path | None, pattern) -> dict[int, str]:
 
 
 def enumerate_sentences(
-    dataframe, dataset_cls, modalities
+    dataframe, dataset_cls, modalities, geometry: bool = False
 ) -> list[_Sentence]:
     """把 DataFrame 归纳成「一句一条」的缓存落位表。
 
@@ -135,6 +145,8 @@ def enumerate_sentences(
             ``image_path`` / ``audio_path``；应当是完整帧集合（与 train/val 划分无关）。
         dataset_cls: 数据集类，命名规则与 ``_mask_path_from_image`` 全部取自它。
         modalities: 本次要构建的模态集合。
+        geometry: 是否同时构建几何量；几何量要读**原分辨率** mask，所以为 True 时
+            无论 ``modalities`` 是否含 mask 都会列 mask 目录。
 
     Returns:
         按 ``(subject, task)`` 顺序排列的句子列表；``row0`` / ``audio_off`` / ``audio_len``
@@ -152,6 +164,8 @@ def enumerate_sentences(
     need_image = "image" in modalities
     need_mask = "mask" in modalities
     need_audio = "audio" in modalities
+    # 几何量必须读 mask 文件（原分辨率），因此与 mask 模态共用目录列表
+    need_mask_files = need_mask or geometry
 
     required = ["subject", "task", "frame_idx", "image_path", "audio_path"]
     missing_cols = [col for col in required if col not in dataframe.columns]
@@ -173,7 +187,9 @@ def enumerate_sentences(
             )
 
         image_names = _list_frames(image_dir, dataset_cls._IMG_RE) if need_image else {}
-        mask_names = _list_frames(mask_dir, dataset_cls._MASK_RE) if need_mask else {}
+        mask_names = (
+            _list_frames(mask_dir, dataset_cls._MASK_RE) if need_mask_files else {}
+        )
 
         max_df_frame = int(group["frame_idx"].max())
         # 帧数取「目录最大帧号」与「DataFrame 最大帧号」的较大者：多帧窗口要读邻帧，
@@ -186,8 +202,8 @@ def enumerate_sentences(
                 task=str(task),
                 image_dir=image_dir if need_image else None,
                 image_names=image_names,
-                mask_dir=mask_dir if need_mask else None,
-                mask_names=mask_names if need_mask else None,
+                mask_dir=mask_dir if need_mask_files else None,
+                mask_names=mask_names if need_mask_files else None,
                 audio_path=Path(str(group["audio_path"].iloc[0])) if need_audio else None,
                 n_frames=max(max_dir_frame, max_df_frame) + 1,
             )
@@ -210,11 +226,12 @@ def _worker_maps(job: dict) -> dict:
 
     Args:
         job: 单个句子的任务字典，需要 ``building`` / ``image_size`` / ``n_rows`` /
-            ``n_audio_samples`` / ``need_image`` / ``need_mask`` / ``need_audio``。
+            ``n_audio_samples`` / ``need_image`` / ``need_mask`` / ``need_audio`` /
+            ``need_geometry``。
 
     Returns:
-        ``{"image", "image_present", "mask", "mask_present", "audio"}`` 中实际需要的键
-        → ``np.memmap``（``mode="r+"``，可写）。
+        ``{"image", "image_present", "mask", "mask_present", "audio", "geometry"}``
+        中实际需要的键 → ``np.memmap``（``mode="r+"``，可写）。
 
     Note:
         进程池按句分散写入，各句区间互不重叠，所以多个 worker 同时写同一个文件是安全的
@@ -249,6 +266,11 @@ def _worker_maps(job: dict) -> dict:
         maps["audio"] = np.memmap(
             root / AUDIO_FILE, np.float32, mode="r+",
             shape=(int(job["n_audio_samples"]),),
+        )
+    if job["need_geometry"]:
+        maps["geometry"] = np.memmap(
+            root / GEOMETRY_FILE, np.float32, mode="r+",
+            shape=(n_rows, int(job["geometry_dim"])),
         )
     _WORKER_MAPS[building] = maps
     return maps
@@ -318,6 +340,27 @@ def _fill_sentence(job: dict) -> int:
                     f"预期 {length}（临时文件被截断？请重跑）"
                 )
             audio[off : off + length] = waveform
+
+    # 4) 几何量：读**原分辨率** mask 查表后逐帧算静态量（不能用 mask.u8 的缩放结果）
+    if job["need_geometry"]:
+        rows = maps["geometry"]
+        mask_dir = Path(job["mask_dir"]) if job["mask_dir"] else None
+        # 灰度 → 类别 id 的 LUT，与数据集的 data.mask_values 同口径
+        lut = np.zeros(256, dtype=np.uint8)
+        for idx, value in enumerate(job["geometry_mask_values"]):
+            lut[int(value)] = idx + 1
+        for frame in range(int(job["n_frames"])):
+            name = job["mask_names"].get(frame) if job["mask_names"] else None
+            row = row0 + frame
+            if name is None:
+                # 缺 mask：整行留 0（valid 全 0）。几何流水线的 modalities 含 mask，
+                # 缺失会在 check_compat 的 mask 审计里提前报错
+                rows[row] = 0.0
+                continue
+            static, valid = frame_geometry(
+                read_mask_ids(mask_dir / name, lut), topk=int(job["geometry_topk"])
+            )
+            rows[row] = np.concatenate([static, valid])
 
     return n_written
 
@@ -392,6 +435,9 @@ def _build_job(
     n_rows: int,
     n_audio_samples: int,
     need,
+    geometry: bool = False,
+    geometry_topk: int = 0,
+    geometry_mask_values=None,
     audio_tmp: Path | None = None,
 ) -> dict:
     """把一个 :class:`_Sentence` 摊平成可以 pickle 给 worker 的任务字典。
@@ -404,6 +450,9 @@ def _build_job(
         n_rows: 全局帧数（memmap 第一维）。
         n_audio_samples: 全局采样点数（``audio.f32`` 长度）。
         need: 要构建的模态集合。
+        geometry: 是否同时构建几何量。
+        geometry_topk: 几何量器官间距的 top-k（``model.geometry.dist_topk``）。
+        geometry_mask_values: 4 个器官灰度值（几何 LUT 用）。
         audio_tmp: 该句音频临时文件路径；解码任务必填，填充任务可缺省。
 
     Returns:
@@ -419,6 +468,10 @@ def _build_job(
         "need_image": "image" in need,
         "need_mask": "mask" in need,
         "need_audio": "audio" in need,
+        "need_geometry": bool(geometry),
+        "geometry_topk": int(geometry_topk),
+        "geometry_mask_values": list(geometry_mask_values or []),
+        "geometry_dim": GEOMETRY_DIM,
         "image_dir": str(sentence.image_dir) if sentence.image_dir else None,
         "image_names": sentence.image_names,
         "mask_dir": str(sentence.mask_dir) if sentence.mask_dir else None,
@@ -433,7 +486,8 @@ def _build_job(
 
 
 def _estimate_size(
-    sentences: list[_Sentence], image_size: int, target_sample_rate: int, modalities
+    sentences: list[_Sentence], image_size: int, target_sample_rate: int, modalities,
+    geometry: bool = False,
 ) -> dict:
     """估算缓存体积（构建前先看能不能塞进磁盘 / 配额）。
 
@@ -442,6 +496,7 @@ def _estimate_size(
         image_size: 图像边长。
         target_sample_rate: 音频目标采样率；用于把原始采样点数换算成重采样后的长度。
         modalities: 要构建的模态集合。
+        geometry: 是否包含几何量（104 B/帧）。
 
     Returns:
         ``{"帧级模态字节": int, "音频字节(估)": int, "总字节(估)": int, "帧数": int}``。
@@ -453,14 +508,16 @@ def _estimate_size(
         音频部分差几十个采样点不影响判断，但把它当精确值去核对构建结果就会误报。
     """
     n_frames = sum(int(s.n_frames) for s in sentences)
-    rows = {"image": 0, "mask": 0}
+    rows = {"image": 0, "mask": 0, "geometry": 0}
     for sentence in sentences:
         if "image" in modalities:
             # 逐帧 S*S 像素 + 1 字节存在性标记
             rows["image"] += int(sentence.n_frames) * (image_size * image_size + 1)
         if "mask" in modalities:
             rows["mask"] += int(sentence.n_frames) * (image_size * image_size + 1)
-    frame_bytes = rows["image"] + rows["mask"]
+    if geometry:
+        rows["geometry"] = n_frames * GEOMETRY_DIM * 4  # float32 × 26 维
+    frame_bytes = sum(rows.values())
 
     audio_bytes = 0
     if "audio" in modalities:
@@ -518,6 +575,9 @@ def build_frame_cache(
     verify: int = 0,
     dataset_name: str = "",
     source_root=None,
+    geometry: bool = False,
+    geometry_topk: int = DEFAULT_DIST_TOPK,
+    mask_values=None,
 ) -> dict:
     """构建整句帧缓存（枚举 → 并行填充）。
 
@@ -533,12 +593,16 @@ def build_frame_cache(
         overwrite: True 时允许覆盖已存在的 ``out_dir``。
         verify: >0 时构建完抽检这么多帧，与直接解码 PNG 的结果比较。
         dataset_name / source_root: 只能写进 ``meta.json``（源追溯用）。
+        geometry: True 时额外构建逐帧几何量（``geometry.f32``，26 维静态量）。
+        geometry_topk: 几何量器官间距的 top-k（``model.geometry.dist_topk``）。
+        mask_values: 4 个器官灰度值；``geometry=True`` 时必填（几何 LUT 用）。
 
     Returns:
         ``meta.json`` 内容；``dry_run=True`` 时返回估算字典。
 
     Raises:
-        ValueError: 模态非法、目录已存在且未给 ``overwrite``、抽检不一致。
+        ValueError: 模态非法、目录已存在且未给 ``overwrite``、几何缺 ``mask_values``、
+            抽检不一致。
         RuntimeError: 枚举不到任何句子。
 
     Note:
@@ -546,11 +610,18 @@ def build_frame_cache(
         的数据文件逐字节相同（``meta.json`` 里的 ``built_at`` 除外）。
     """
     need = tuple(modalities)
-    sentences = enumerate_sentences(dataframe, dataset_cls, need)
+    if geometry and (not mask_values or len(mask_values) != 4):
+        raise ValueError(
+            "构建几何量需要 --mask-values 给出 4 个器官灰度值（灰度→器官 id 的顺序会影响"
+            f"特征值），实际得到: {mask_values!r}"
+        )
+    sentences = enumerate_sentences(dataframe, dataset_cls, need, geometry=geometry)
     n_rows = sum(int(sentence.n_frames) for sentence in sentences)
 
     if dry_run:
-        estimate = _estimate_size(sentences, image_size, target_sample_rate, need)
+        estimate = _estimate_size(
+            sentences, image_size, target_sample_rate, need, geometry=geometry
+        )
         print(
             f"[build_frame_cache] (dry-run) {len(sentences)} 句 / {estimate['帧数']} 帧，"
             f"模态 {sorted(need)}，S={image_size}，sr={target_sample_rate}"
@@ -609,12 +680,17 @@ def build_frame_cache(
         _allocate(building / MASK_PRESENT_FILE, n_rows)
     if "audio" in need:
         _allocate(building / AUDIO_FILE, n_audio_samples * 4)
+    if geometry:
+        _allocate(building / GEOMETRY_FILE, n_rows * GEOMETRY_DIM * 4)
 
     # ── 第 3 步：并行填充帧行（顺带把临时音频拷进 audio.f32） ────────────
     fill_jobs = [
         _build_job(
             sentence, building, image_size, target_sample_rate, n_rows, n_audio_samples,
             need,
+            geometry=geometry,
+            geometry_topk=geometry_topk,
+            geometry_mask_values=mask_values,
             # 临时文件编号必须与第 1 步一致，否则拷贝会读到别人的句子
             audio_tmp=(
                 building / _AUDIO_TMP_DIR / f"{index:06d}.f32"
@@ -651,10 +727,14 @@ def build_frame_cache(
         "source_root": str(source_root) if source_root else None,
         "image_size": int(image_size),
         "target_sample_rate": int(target_sample_rate),
-        "modalities": sorted(need),
+        "modalities": sorted(need) + (["geometry"] if geometry else []),
         "n_rows": int(n_rows),
         "n_sentences": len(sentences),
         "n_audio_samples": int(n_audio_samples),
+        # 几何量：只记影响特征值的三个量（读取端 check_compat 校验前两项）
+        "geometry_dim": GEOMETRY_DIM,
+        "geometry_topk": int(geometry_topk) if geometry else None,
+        "geometry_mask_values": [int(v) for v in (mask_values or [])] if geometry else None,
         "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     (building / META_NAME).write_text(
@@ -766,9 +846,8 @@ def _verify_against_png(
         seed: 抽样随机种子；固定值让「同一份缓存重跑抽检」结论可复现。
 
     Raises:
-        ValueError: 任一抽检帧的图像 / mask 像素或音频波形不一致时抛出，消息里给出
-            句子 key、帧号与不一致的像素数（便于立刻区分「构建口径变了」还是
-            「PNG 在构建后被改过」）。
+        ValueError: 任一抽检帧的图像 / mask 像素 / 几何量 / 音频波形不一致时抛出，
+            消息里给出句子 key、帧号与不一致的像素（维）数。
 
     Note:
         音频额外抽 5 句整段比较：音频不按帧抽，单独比较更能反映「重采样配置变了」这类问题。
@@ -777,41 +856,67 @@ def _verify_against_png(
     image_size = int(cache.meta["image_size"])
     rng = random.Random(seed)
 
+    # 候选帧：有图像用图像，纯几何构建（未建 image）时用 mask
     candidates = [
         (sentence, frame)
         for sentence in sentences
-        if sentence.image_names
-        for frame in sorted(sentence.image_names)
+        if sentence.image_names or sentence.mask_names
+        for frame in sorted(sentence.image_names or sentence.mask_names or {})
     ]
     if not candidates:
-        print("[build_frame_cache] --verify 无可用帧（本次没构建 image），跳过抽检")
+        print("[build_frame_cache] --verify 无可用帧，跳过抽检")
         return
+
+    has_mask = "mask" in cache.meta["modalities"]
+    has_geometry = "geometry" in cache.meta["modalities"]
+    geo_lut = np.zeros(256, dtype=np.uint8)
+    for idx, value in enumerate(cache.meta.get("geometry_mask_values") or []):
+        geo_lut[int(value)] = idx + 1
+    geo_topk = int(cache.meta.get("geometry_topk") or DEFAULT_DIST_TOPK)
 
     picked = rng.sample(candidates, min(int(n_samples), len(candidates)))
     for sentence, frame in picked:
-        actual = cache.image_window(sentence.key, frame, 0)[0]
-        expected = read_image_u8(sentence.image_dir / sentence.image_names[frame], image_size)
-        if not np.array_equal(actual, expected):
-            diff = int(np.count_nonzero(actual != expected))
-            raise ValueError(
-                f"抽检失败（图像）：{sentence.key} 帧 {frame} 有 {diff} 个像素不一致"
-            )
-        if "mask" in cache.meta["modalities"]:
-            mask_name = (sentence.mask_names or {}).get(frame)
+        image_name = sentence.image_names.get(frame) if sentence.image_names else None
+        if image_name is not None:
+            actual = cache.image_window(sentence.key, frame, 0)[0]
+            expected = read_image_u8(sentence.image_dir / image_name, image_size)
+            if not np.array_equal(actual, expected):
+                diff = int(np.count_nonzero(actual != expected))
+                raise ValueError(
+                    f"抽检失败（图像）：{sentence.key} 帧 {frame} 有 {diff} 个像素不一致"
+                )
+
+        mask_name = (sentence.mask_names or {}).get(frame)
+        if has_mask:
             if mask_name is None:
-                # 构建时记为缺 mask；抽检只要求存在性标记一致，不把缺文件当失败
+                # 构建时记为缺 mask；抽检只要求存在性标记一致
                 if cache.mask_window(sentence.key, frame, 0)[0].any():
                     raise ValueError(
                         f"抽检失败（mask 存在性）：{sentence.key} 帧 {frame} 缺 mask，"
                         "但缓存里不是全 0"
                     )
-                continue
-            actual_mask = cache.mask_window(sentence.key, frame, 0)[0]
-            expected_mask = read_mask_u8(sentence.mask_dir / mask_name, image_size)
-            if not np.array_equal(actual_mask, expected_mask):
-                diff = int(np.count_nonzero(actual_mask != expected_mask))
+            else:
+                actual_mask = cache.mask_window(sentence.key, frame, 0)[0]
+                expected_mask = read_mask_u8(sentence.mask_dir / mask_name, image_size)
+                if not np.array_equal(actual_mask, expected_mask):
+                    diff = int(np.count_nonzero(actual_mask != expected_mask))
+                    raise ValueError(
+                        f"抽检失败（mask）：{sentence.key} 帧 {frame} 有 {diff} 个像素不一致"
+                    )
+
+        if has_geometry:
+            actual_geo = cache.geometry_window(sentence.key, frame, 0)[0]
+            if mask_name is None:
+                expected_geo = np.zeros(GEOMETRY_DIM, dtype=np.float32)
+            else:
+                static, valid = frame_geometry(
+                    read_mask_ids(sentence.mask_dir / mask_name, geo_lut), topk=geo_topk
+                )
+                expected_geo = np.concatenate([static, valid])
+            if not np.array_equal(actual_geo, expected_geo):
+                diff = int(np.count_nonzero(actual_geo != expected_geo))
                 raise ValueError(
-                    f"抽检失败（mask）：{sentence.key} 帧 {frame} 有 {diff} 个像素不一致"
+                    f"抽检失败（几何量）：{sentence.key} 帧 {frame} 有 {diff} 维不一致"
                 )
 
     if "audio" in cache.meta["modalities"]:
@@ -909,6 +1014,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="允许覆盖已存在的 --out 目录（先删掉旧缓存）",
     )
     parser.add_argument(
+        "--geometry",
+        action="store_true",
+        help="额外构建逐帧几何量（geometry.f32，26 维静态量）；需要 --mask-values",
+    )
+    parser.add_argument(
+        "--geometry-topk",
+        type=int,
+        default=DEFAULT_DIST_TOPK,
+        help=f"几何量器官间距的 top-k，必须与 model.geometry.dist_topk 一致（默认 {DEFAULT_DIST_TOPK}）",
+    )
+    parser.add_argument(
+        "--mask-values",
+        nargs=4,
+        type=int,
+        default=None,
+        help="4 个器官灰度值（顺序即 one-hot 通道顺序），几何量的灰度→id 查表用",
+    )
+    parser.add_argument(
         "--verify",
         type=int,
         default=0,
@@ -998,6 +1121,9 @@ def main(argv=None) -> int:
             verify=args.verify,
             dataset_name=dataset_name,
             source_root=source_root,
+            geometry=args.geometry,
+            geometry_topk=args.geometry_topk,
+            mask_values=args.mask_values,
         )
     except (ValueError, RuntimeError) as exc:
         print(f"[build_frame_cache] ERROR: {exc}", file=sys.stderr)

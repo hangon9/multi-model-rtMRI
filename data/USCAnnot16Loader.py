@@ -15,7 +15,12 @@ import torchvision.transforms.functional as F
 import torchaudio
 
 from data.frame_cache import FrameCache, frame_key
-from data.mask_geometry import frame_geometry, resolve_feature_cfg, window_geometry
+from data.mask_geometry import (
+    STATIC_DIM,
+    frame_geometry,
+    resolve_feature_cfg,
+    window_geometry,
+)
 from data.slice_audio import extract_audio_segment
 
 
@@ -270,6 +275,9 @@ class USCAnnot16Dataset(Dataset):
             target_sample_rate=self.target_sample_rate,
             need=self.modalities,
             key_max_frame=key_max_frame,
+            # 几何支线：多校验 dist_topk 与 mask_values（两者会改变 22 维数值）
+            geometry_cfg=self.geometry_cfg,
+            mask_values=self.mask_values,
         )
         self._frame_cache = cache
 
@@ -601,7 +609,21 @@ class USCAnnot16Dataset(Dataset):
             每帧 mask 会被读两次（图像窗口一次、这里一次）。首版接受这个 I/O 开销：
             走图像窗口那条路时 mask 已缩到 ``image_size`` 并做了仿射，几何量不能再从
             那里取。只读窗口内的 T 帧，不外扩（速度在窗口边界用单侧差分）。
+            配了帧缓存时只切 ``[T, 26]`` 静态量，平滑 / 差分仍在这里算。
         """
+        if self._frame_cache is not None:
+            # 缓存里只有逐帧静态量 + 存在标志，48 维仍由 window_geometry 在读取端拼
+            rows = self._frame_cache.geometry_window(
+                frame_key(row["subject"], row["task"]), center_idx, self._half
+            )
+            geometry = window_geometry(
+                rows[:, :STATIC_DIM],
+                rows[:, STATIC_DIM:],
+                kernel=self.geometry_cfg["smooth_kernel"],
+                velocity=self.geometry_cfg["velocity"],
+            )
+            return torch.from_numpy(geometry)
+
         statics, valids = [], []
         topk = self.geometry_cfg["dist_topk"]
         for offset in range(-self._half, self._half + 1):

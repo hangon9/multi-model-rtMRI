@@ -63,8 +63,11 @@ MASK_FILE = "mask.u8"
 MASK_PRESENT_FILE = "mask_present.u8"
 #: 整句音频文件（float32，``[n_audio_samples]``）
 AUDIO_FILE = "audio.f32"
+#: 逐帧几何量（float32，``[n_rows, 26]`` = static 22 + valid 4）
+GEOMETRY_FILE = "geometry.f32"
 
-#: 允许出现在 ``meta.json["modalities"]`` 里的模态名，与 ``data.splits.MODALITIES`` 同集合
+#: 允许出现在 ``meta.json["modalities"]`` 里的模态名；前三项与 ``data.splits.MODALITIES`` 同集合，
+#: ``geometry`` 是从 ``mask`` 派生的可选产物
 CACHE_MODALITIES = ("image", "mask", "audio")
 
 #: 重建缓存的命令行提示；所有「参数对不上」的错误信息都会带上它
@@ -134,6 +137,31 @@ def read_mask_u8(path, image_size: int) -> np.ndarray:
             f"mask 须为 8 位单通道: {path} (shape={arr.shape}, dtype={arr.dtype})"
         )
     return arr
+
+
+def read_mask_ids(path, lut) -> np.ndarray:
+    """读一张 mask 并**保持原分辨率**查表成类别 id（几何量专用）。
+
+    几何量刻意在缩放与仿射前的原图上算（尺度靠除以图边长归一化），所以不能用
+    :func:`read_mask_u8` 的缩放结果。
+
+    Args:
+        path: mask PNG 路径。
+        lut: 长度 256 的 uint8 查表（灰度 → 类别 id），由 ``data.mask_values`` 生成。
+
+    Returns:
+        ``uint8 [H, W]``，取值 0（背景）/ 1..4（器官）。
+
+    Raises:
+        ValueError: mask 不是 8 位单通道（LUT 下标会越界）。
+    """
+    with Image.open(path) as img:
+        arr = np.array(img)
+    if arr.ndim != 2 or arr.dtype != np.uint8:
+        raise ValueError(
+            f"mask 须为 8 位单通道: {path} (shape={arr.shape}, dtype={arr.dtype})"
+        )
+    return lut[arr]
 
 
 def decode_mono_resampled(audio_path, target_sample_rate: int) -> np.ndarray:
@@ -300,6 +328,13 @@ class FrameCache:
         """``image_present.u8`` / ``mask_present.u8`` 的 ``[n_rows]`` 视图。"""
         return self._mem(filename, np.uint8, (int(self.meta["n_rows"]),))
 
+    def _geometry_rows(self) -> np.memmap:
+        """``geometry.f32`` 的 ``[n_rows, 26]`` 视图；维数取自 meta，不在这里硬编码。"""
+        return self._mem(
+            GEOMETRY_FILE, np.float32,
+            (int(self.meta["n_rows"]), int(self.meta["geometry_dim"])),
+        )
+
     def _entry(self, key: str) -> dict:
         """取句子索引项；句子不在缓存里时抛 ``ValueError``。
 
@@ -431,6 +466,28 @@ class FrameCache:
         off = int(entry["audio_off"])
         return rows[off : off + int(entry["audio_len"])]
 
+    def geometry_window(self, key: str, center: int, half: int = 0) -> np.ndarray:
+        """取几何窗口 ``float32 [T, 26]``（列序 = ``static 22 → valid 4``）。
+
+        只提供**逐帧静态量**：平滑与差分（``window_geometry``）依赖窗长 /
+        ``smooth_kernel`` / ``velocity``，由调用方在读取端算。
+
+        Raises:
+            ValueError: 本次缓存未建 geometry，或窗口越界。
+        """
+        if "geometry" not in self.meta["modalities"]:
+            raise ValueError(f"帧缓存 {self.root} 未建 geometry，请用 --geometry 重建")
+        entry = self._entry(key)
+        lo = int(center) - int(half)
+        hi = int(center) + int(half)
+        n_frames = int(entry["n_frames"])
+        if lo < 0 or hi >= n_frames:
+            raise ValueError(
+                f"帧缓存几何窗口越界：句子 {key} 帧 {lo}..{hi} 超出 0..{n_frames - 1}"
+            )
+        row0 = int(entry["row0"])
+        return self._geometry_rows()[row0 + lo : row0 + hi + 1]
+
     def audio_by_path(self, audio_path) -> np.ndarray:
         """按 ``audio_path`` 取整段波形（基类 ``_load_full_audio`` 只拿得到路径）。
 
@@ -458,6 +515,8 @@ class FrameCache:
         target_sample_rate: int,
         need,
         key_max_frame: dict[str, int],
+        geometry_cfg: dict | None = None,
+        mask_values=None,
     ) -> None:
         """核对缓存与本次 run 的配置 / DataFrame 是否同源，并对缺帧做汇总。
 
@@ -470,6 +529,10 @@ class FrameCache:
                 缓存里有而本次不用的模态不算缺失。
             key_max_frame: ``{句子 key: 该句在 DataFrame 里的最大帧号}``；用来校验句子
                 覆盖与「缓存长度 ≥ DataFrame 最大帧号」。
+            geometry_cfg: ``resolve_feature_cfg`` 的产物；非 None 时额外校验几何缓存的
+                ``dist_topk`` 与维数。
+            mask_values: ``data.mask_values``；``geometry_cfg`` 非 None 时用来校验
+                几何缓存的器官 id 顺序。
 
         Raises:
             ValueError: 图像边长 / 采样率与缓存不一致、请求的模态没构建、某些句子不在
@@ -525,6 +588,10 @@ class FrameCache:
         if "mask" in need:
             self._audit_mask_coverage(key_max_frame)
 
+        # 4.5) 几何量：只校验两个会改变特征值的参数（器官 id 顺序、dist_topk）
+        if geometry_cfg is not None:
+            self._check_geometry(geometry_cfg, mask_values)
+
         # 5) 图像缺帧只做汇总（真正的失败点与 PNG 路径一致，在读那一帧时）
         n_missing, n_affected = self._count_missing(IMAGE_PRESENT_FILE, key_max_frame)
         print(
@@ -559,6 +626,43 @@ class FrameCache:
                 n_missing += missing
                 n_affected += 1
         return n_missing, n_affected
+
+    def _check_geometry(self, geometry_cfg: dict, mask_values) -> None:
+        """校验几何缓存与 ``model.geometry`` / ``data.mask_values`` 一致。
+
+        只比两个会改变 22 维数值的参数：器官 id 顺序与 ``dist_topk``。算法改版导致的
+        旧缓存由构建时的 ``--verify`` 抽检发现。
+
+        Raises:
+            ValueError: 未建几何缓存、维数不是 26、``dist_topk`` 或 ``mask_values`` 不一致。
+        """
+        meta = self.meta
+        if "geometry" not in meta["modalities"]:
+            raise ValueError(
+                f"本次 run 启用了几何支线，但帧缓存 {self.root} 未建几何量；"
+                "请重建并加 --geometry --mask-values ..."
+            )
+        # 延迟导入：scipy 只在真的带几何支线时才需要
+        from data.mask_geometry import STATIC_DIM, VALID_DIM
+
+        expected_dim = STATIC_DIM + VALID_DIM
+        if int(meta.get("geometry_dim", -1)) != expected_dim:
+            raise ValueError(
+                f"帧缓存 {self.root} 的 geometry_dim={meta.get('geometry_dim')} 与代码的 "
+                f"{expected_dim} 不一致（特征定义改过？）；请重建缓存"
+            )
+        if int(meta.get("geometry_topk", -1)) != int(geometry_cfg["dist_topk"]):
+            raise ValueError(
+                f"帧缓存 {self.root} 的 geometry_topk={meta.get('geometry_topk')} 与 "
+                f"model.geometry.dist_topk={geometry_cfg['dist_topk']} 不一致；请重建缓存"
+            )
+        cached_values = [int(v) for v in (meta.get("geometry_mask_values") or [])]
+        if cached_values != [int(v) for v in (mask_values or [])]:
+            raise ValueError(
+                f"帧缓存 {self.root} 的 geometry_mask_values={cached_values} 与 "
+                f"data.mask_values={list(mask_values or [])} 不一致（器官 id 顺序变了）；"
+                "请重建缓存"
+            )
 
     def _audit_mask_coverage(self, key_max_frame: dict[str, int]) -> None:
         """请求 mask 时按被试汇总缺 mask 的帧数，有缺失直接报错。
@@ -623,12 +727,14 @@ __all__ = [
     "frame_key",
     "read_image_u8",
     "read_mask_u8",
+    "read_mask_ids",
     "decode_mono_resampled",
     "IMAGE_FILE",
     "IMAGE_PRESENT_FILE",
     "MASK_FILE",
     "MASK_PRESENT_FILE",
     "AUDIO_FILE",
+    "GEOMETRY_FILE",
     "META_NAME",
     "INDEX_NAME",
 ]

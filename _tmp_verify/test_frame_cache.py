@@ -594,6 +594,79 @@ def test_bt9_smoke_and_speed(tmp: Path):
     )
 
 
+def _dataset_with_geometry(df, *, cache, window, mask_values, geo_cfg):
+    """构造带几何支线的数据集（B-T10 用）。"""
+    return USCAnnot16Dataset(
+        df,
+        image_size=CACHE_SIZE,
+        target_sample_rate=16000,
+        fps=15,
+        window_frames=window,
+        train=False,
+        data_augment=False,
+        modalities={"image", "mask", "audio"},
+        mask_values=mask_values,
+        geometry_cfg=geo_cfg,
+        frame_cache=cache,
+    )
+
+
+def test_bt10_geometry(tmp: Path):
+    """几何缓存：缓存 vs PNG 逐位相同；mask_values / dist_topk 不一致时报错。"""
+    from data.mask_geometry import STATIC_DIM, VALID_DIM
+
+    df, _ = make_annot16(tmp / "data")
+    out = tmp / "fc"
+    _build(
+        df, out,
+        modalities=("image", "mask", "audio"),
+        geometry=True, geometry_topk=5, mask_values=MASK_VALUES, verify=30,
+    )
+    geo_cfg = {"dist_topk": 5, "smooth_kernel": (0.25, 0.5, 0.25), "velocity": True}
+    expect_dim = STATIC_DIM + VALID_DIM + STATIC_DIM  # 静态 + 速度 + 存在标志
+
+    for window in (1, 5, 11):
+        outs = []
+        for cache in (None, str(out)):
+            ds = _dataset_with_geometry(
+                df, cache=cache, window=window, mask_values=MASK_VALUES, geo_cfg=geo_cfg
+            )
+            outs.append([ds[i]["geometry"] for i in range(len(ds))])
+        for i, (a, b) in enumerate(zip(outs[0], outs[1])):
+            assert a.shape == (window, expect_dim), a.shape
+            if not torch.equal(a, b):
+                raise AssertionError(f"B-T10 窗口={window} 样本 {i}: 几何量逐位不一致")
+
+    # 参数不一致：dist_topk / mask_values 都必须报错
+    for kwargs, expect in (
+        ({"geo_cfg": dict(geo_cfg, dist_topk=3)}, "geometry_topk"),
+        ({"mask_values": [1, 2, 3, 4]}, "geometry_mask_values"),
+    ):
+        try:
+            _dataset_with_geometry(
+                df, cache=str(out), window=5,
+                mask_values=kwargs.get("mask_values", MASK_VALUES),
+                geo_cfg=kwargs.get("geo_cfg", geo_cfg),
+            )
+        except ValueError as exc:
+            assert expect in str(exc), str(exc)
+        else:
+            raise AssertionError(f"B-T10: {kwargs} 没有报错")
+
+    # 缓存没建几何量：启用支线时必须报错（不静默回退到读 PNG）
+    _build(df, tmp / "fc_nogeo", modalities=("image", "mask", "audio"))
+    try:
+        _dataset_with_geometry(
+            df, cache=str(tmp / "fc_nogeo"), window=5,
+            mask_values=MASK_VALUES, geo_cfg=geo_cfg,
+        )
+    except ValueError as exc:
+        assert "未建几何量" in str(exc), str(exc)
+    else:
+        raise AssertionError("B-T10: 缓存未建几何量时没有报错")
+    print("[B-T10] 几何缓存逐位一致 + 参数校验 ✓")
+
+
 # ---------------------------------------------------------------------------
 def main() -> int:
     """依次运行全部用例（每个用例独立临时目录）。"""
@@ -607,11 +680,12 @@ def main() -> int:
         test_bt7_build,
         test_bt8_backward_compatible,
         test_bt9_smoke_and_speed,
+        test_bt10_geometry,
     )
     for case in cases:
         with tempfile.TemporaryDirectory() as tmp:
             case(Path(tmp))
-    print("\n[B] 全部 9 项通过")
+    print("\n[B] 全部 10 项通过")
     return 0
 
 
