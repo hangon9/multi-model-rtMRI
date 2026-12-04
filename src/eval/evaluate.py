@@ -251,6 +251,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run fold-comparison evaluation for best_model_fold_*.pt checkpoints",
     )
+    parser.add_argument(
+        "--no-frame-cache",
+        action="store_true",
+        help=(
+            "Ignore the whole-sentence frame cache path embedded in the checkpoint "
+            "and read PNG / wav directly (path comes from the training machine)."
+        ),
+    )
     timit_group = parser.add_argument_group(
         "cross-domain (USC-TIMIT) evaluation",
         "Only used when 'timit' appears in --eval-sets. USC-TIMIT is eval-only: "
@@ -361,6 +369,7 @@ def _run_or_load_inference(
     model_family: Optional[str] = None,
     timit_root: Optional[Path] = None,
     timit_subjects: Optional[List[str]] = None,
+    use_frame_cache: bool = True,
 ) -> Tuple[Dict[str, Dict[str, np.ndarray]], Dict[str, Any]]:
     """跑推理（或读缓存），返回 ``(results, meta)``。
 
@@ -374,6 +383,7 @@ def _run_or_load_inference(
             ``None`` 表示自动识别（此时无条件信任缓存）。
         timit_root: 本次解析后的 USC-TIMIT 根目录（绝对路径）；``mode == "timit"`` 时必填。
         timit_subjects: 本次的 TIMIT 被试过滤列表；None 表示全部被试。
+        use_frame_cache: 是否使用 ckpt 里的整句帧缓存路径（``--no-frame-cache`` 置 False）。
 
     Returns:
         ``results``：``{task: {"preds": ndarray, "labels": ndarray}}``；
@@ -415,6 +425,7 @@ def _run_or_load_inference(
         model_family=model_family,
         timit_root=timit_root,
         timit_subjects=timit_subjects,
+        use_frame_cache=use_frame_cache,
     )
 
     raw_dir.mkdir(parents=True, exist_ok=True)
@@ -563,6 +574,7 @@ def _run_fold_comparison(
     model_family: Optional[str] = None,
     timit_root: Optional[Path] = None,
     timit_subjects: Optional[List[str]] = None,
+    use_frame_cache: bool = True,
 ) -> Dict[str, Dict[str, Any]]:
     """跑 ``best_model_fold_*.pt`` 的逐折对比评估。
 
@@ -581,6 +593,7 @@ def _run_fold_comparison(
         allowed_folds: 仅比较这些折；None 表示全部已发现折。
         timit_root: USC-TIMIT 根目录（绝对路径）；``mode == "timit"`` 时必填。
         timit_subjects: TIMIT 被试过滤列表；None 表示全部被试。
+        use_frame_cache: 是否使用 ckpt 里的整句帧缓存路径。
 
     Returns:
         ``{task: {"folds": {fold_id: f1}, "mean": float, "std": float}}``（std 为 ddof=0）；
@@ -662,6 +675,7 @@ def _run_fold_comparison(
                 model_family=model_family,
                 timit_root=timit_root,
                 timit_subjects=timit_subjects,
+                use_frame_cache=use_frame_cache,
             )
             for fold_id, value in fresh.items():
                 cache_path = raw_dir / f"results_fold{fold_id}.pkl"
@@ -678,6 +692,7 @@ def _run_fold_comparison(
             model_family=model_family,
             timit_root=timit_root,
             timit_subjects=timit_subjects,
+            use_frame_cache=use_frame_cache,
         )
         for fold_id, value in per_fold.items():
             cache_path = raw_dir / f"results_fold{fold_id}.pkl"
@@ -954,6 +969,7 @@ def _run_eval_for_mode(
     model_family: Optional[str] = None,
     timit_root: Optional[Path] = None,
     timit_subjects: Optional[List[str]] = None,
+    use_frame_cache: bool = True,
 ) -> Dict[str, Dict[str, Any]]:
     """跑一次 inference + per-task 图/metrics + meta，全部写入 eval_root 下。
 
@@ -970,6 +986,7 @@ def _run_eval_for_mode(
         model_family: ``--model`` 解析后的内部模型族标签；``None`` 表示自动识别。
         timit_root: USC-TIMIT 根目录（绝对路径）；``mode == "timit"`` 时必填。
         timit_subjects: TIMIT 被试过滤列表；None 表示全部被试。
+        use_frame_cache: 是否使用 ckpt 里的整句帧缓存路径。
 
     Returns:
         ``{task: {"folds", "mean", "std"}}``：``--eval-folds`` 时为跳折汇总，否则为
@@ -995,6 +1012,7 @@ def _run_eval_for_mode(
         model_family=model_family,
         timit_root=timit_root,
         timit_subjects=timit_subjects,
+        use_frame_cache=use_frame_cache,
     )
 
     active_tasks = _active_tasks_from_meta(meta)
@@ -1051,6 +1069,7 @@ def _run_eval_for_mode(
             model_family=model_family,
             timit_root=timit_root,
             timit_subjects=timit_subjects,
+            use_frame_cache=use_frame_cache,
         )
 
     # 单 ckpt 路径：没有跳折数据，标准差记 0（柱状图会自动不画误差线）
@@ -1227,6 +1246,7 @@ def main() -> None:
             model_family=model_family,
             timit_root=timit_root,
             timit_subjects=args.timit_subjects,
+            use_frame_cache=not args.no_frame_cache,
         )
         if head_stats:
             heads_by_mode[mode] = _overall_head_stats(head_stats)

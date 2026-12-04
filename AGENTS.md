@@ -25,12 +25,16 @@ Two multimodal designs coexist:
 - Train multimodal fusion: `python train_multimodal_fusion.py --config configs/multimodal_fusion_concat.yaml` (`fusion_type` ∈ concat | gated | cross_attention | mbt)
 - Train distillation (fusion teacher → img student): `python train_distill.py --config configs/distill_img_ResNet50_logit.yaml`（必须先在 `distill.teacher_ckpt` 填教师 ckpt 目录）
 - Train img_organ (训练期 mask 分割监督 → 推理只用图像): `python train_img_organ.py --config configs/img_organ_ResNet50.yaml`（要求 `data.modalities` 的 train/val 含 `mask` + `model.image_encoder.multi_scale.enabled: true`）
+- Build frame cache (阶段 B，可选加速): `python -m data.build_frame_cache --dataset annot16 --csv data/USC-annot-16/DataFrame-annot-16.csv --out data/USC-annot-16/frame_cache_s128 --image-size 128 --modalities image mask audio --workers 8 [--dry-run] [--verify 200]`
+  - TIMIT：`--dataset timit --root data/USC-TIMIT --out data/USC-TIMIT/frame_cache_s128 --subjects f1`
+  - 构建完在 config 里写 `data.frame_cache: <out>`（TIMIT 跨域评估写 `data.timit_frame_cache`）；置 `null` 即回到 PNG 路径。
 - Train img_mask 的三个几何模式（E1 / G0 / E2，均由 `train_img_mask.py` 训练）：
   - E1 对照: `python train_img_mask.py --config configs/img_mask_oracle_ResNet50.yaml`
   - G0 只用几何量（`mode: "only"`）: `python train_img_mask.py --config configs/img_geo_only_ResNet50.yaml`
   - E2 图像+mask+几何支线（`mode: "fuse"`）: `python train_img_mask.py --config configs/img_mask_geo_fuse_ResNet50.yaml`
   - 三者都要求三阶段的 `data.modalities` 都含 `mask`（`train/val/eval: [image, mask]`）；`mode != "none"` 还要求 `model.geometry` 块存在
 - Evaluate: `python -m src.eval.evaluate --checkpoint checkpoints/best_model.pt --log-dir logs/<experiment>_<YYYYMMDD_HHMMSS>`
+  - `--no-frame-cache`：忽略 ckpt 里的整句帧缓存路径（路径来自训练机器，换机器 / 缓存已删时用）。
   - `--eval-folds`: compare per-fold checkpoints (`checkpoints/best_model_fold_{1..5}.pt`).
   - `--eval-folds` 只对比 `data.train_fold` 中列出的折（未列出时对比全部已发现折），避免历史遗留折 checkpoint 干扰。
   - `--skip-inference`: reuse cached `raw/results.pkl` instead of re-running inference.
@@ -78,6 +82,7 @@ Shared across all pipelines:
 - `data.window_frames`: `1` = single-frame; `5` = multi-frame (image + audio share the window; must be odd).
 - `data.phonemic_table` must point to `data/Phonemic_Table.xlsx`.
 - 模态按需加载：`data.modalities.{train,val,eval}` 各自声明要读的模态（`image` / `audio` / `mask`），未声明的模态**不出现在 batch 里**（误访问即 `KeyError`），数据层也不为它付 I/O。解析入口 `data/splits.py::resolve_modalities(cfg_data, phase)`：`val` / `eval` 缺省继承 `train`；`mask` 必须与 `image` 同时请求（mask 是 image 的后 4 通道）；任一阶段含 `mask` 则 `mask_values` 必填（4 个器官灰度值，顺序即 one-hot 通道顺序）；`model.geometry.mode != "none"` 要求三阶段都含 `mask`。各流水线矩阵：img baseline `[image]`、wav baseline `[audio]`、contrast train/val `[image,audio]` + eval `[image]`、fusion 三阶段 `[image,audio]`、distill train `[image,audio]` + val/eval `[image]`、img_organ train/val `[image,mask]` + eval `[image]`、img_mask oracle / E1 / G0 / E2 三阶段 `[image,mask]`。`create_dataloader(..., train=, phase=, modalities=)` 的 `phase` 决定读哪一块（`train=False` 缺省仍是 `eval`，训练脚本的验证 loader 必须显式传 `phase="val"`）；训练脚本启动时用 `check_pipeline_modalities` 自检，评估入口用 `src/eval/inference.py::_require_eval_modalities`（模型族 → 必需模态表，多余模态只告警）。边界帧裁剪只看 `window_frames`、与模态无关，否则 audio-only 与 image-only 的帧集合不同、指标不可对照。旧的 `data.train_mask` / `data.eval_mask` / `data.use_mask` 已废弃，只在读历史 config / ckpt 时按旧语义还原（`FutureWarning`）。
+- 整句帧缓存（阶段 B，可选）：`data.frame_cache`（训练 / 评估）与 `data.timit_frame_cache`（只 `--eval-sets timit`）指向 `python -m data.build_frame_cache --out` 的产物，为 `null` / 缺省即走 PNG 路径。缓存内置 PNG 解码 + Resize / mask 缩放 / wav 解码，Dataset 输出与 PNG 路径**逐位相同**（含训练期增强：缓存分支不增减、不重排 RNG 调用）。配置了但目录不存在 / 缺 `meta.json` → 直接 `ValueError`，不静默回退；**改 `model.image_encoder.img_size` 或 `data.audio_sample_rate` 必须重建**（`FrameCache.check_compat` 启动期拦下）。`mask` 存原始灰度，改 `data.mask_values` 无需重建；带几何支线的流水线仍会读 mask PNG（几何量要原分辨率）。
 - Image model: `model.image_encoder.model_name` ∈ {vit, ViT-Base, ResNet50}; `model.temporal.temporal_type` ∈ {none, conformer}.
 - Audio model: `model.backbone.model_name` (HF id); `model.encoder.encoder_type` ∈ {attention, conformer}.
 - LR groups: img → `lr_encoder`/`lr_temporal`/`lr_classifier`; wav → `lr_backbone`/`lr_encoder`/`lr_classifier`/`lr_global`.
@@ -130,6 +135,7 @@ Shared across all pipelines:
 | `docs/plans/img_organ_plan.md` | `img_organ` 流水线（阶段 0 多尺度、阶段 0.5 mask 开关拆分、阶段 1~4 模型/训练/评估）+ `img_mask` oracle 对照与实验矩阵。 |
 | `docs/plans/img_mask_geometry_plan.md` | 几何量支线设计：几何量定义（质心/面积/间距/速度/存在标志）、`data/mask_geometry.py`、`GeometryEncoder`，以及 G0（已实现，`mode: "only"`）/ E2（已实现，`mode: "fuse"`）的实验设计与判定准则。 |
 | `docs/plans/modality_on_demand_plan.md` | 模态按需加载：`data.modalities` 取代 `train_mask` / `eval_mask`，三阶段解析、旧键兼容映射、数据集按需产出键、评估端模型族 → 必需模态表。 |
+| `docs/plans/frame_cache_and_gpu_assemble_plan.md` | 数据加载加速：阶段 B（整句帧缓存，memmap）+ 阶段 C（uint8 传输 + GPU 组装，**未实现**）。阶段 B 已落地（`data/frame_cache.py` + `data/build_frame_cache.py` + 数据集缓存分支）。 |
 
 ## Results clearfication
 Every result in the 'hpc' folder are the results of the experiments conducted on the HPC cluster. Other results outside the 'hpc' folder are the results of the experiments conducted on the local machine. DO NOT cofuse them.

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import re
 from datetime import datetime
 from pathlib import Path
@@ -759,6 +760,7 @@ def run_inference_all_folds(
     timit_subjects: list[str] | None = None,
     mask_mode: str = "gt",
     geo_mode: str = "gt",
+    use_frame_cache: bool = True,
 ) -> dict[int, tuple[dict, dict]]:
     """Run run_inference() for every discovered fold checkpoint.
 
@@ -772,6 +774,8 @@ def run_inference_all_folds(
         timit_subjects: 仅评估这些被试验；None 表示全部。
         mask_mode: 仅 ``image_mask`` 族有效，透传给 ``run_inference``。
         geo_mode: 仅 ``image_mask`` 族里带几何支线的 ckpt 有效，透传给 ``run_inference``。
+        use_frame_cache: 是否允许用整句帧缓存（ckpt 内嵌 config 里的缓存路径），
+            透传给 ``run_inference``。
 
     Returns:
         ``{fold_id: (results, meta)}``，键按 fold 升序（``discover_fold_checkpoints`` 已排序）。
@@ -796,6 +800,7 @@ def run_inference_all_folds(
             timit_subjects=timit_subjects,
             mask_mode=mask_mode,
             geo_mode=geo_mode,
+            use_frame_cache=use_frame_cache,
         )
     return results
 
@@ -813,6 +818,7 @@ def run_inference(
     timit_subjects: list[str] | None = None,
     mask_mode: str = "gt",
     geo_mode: str = "gt",
+    use_frame_cache: bool = True,
 ) -> tuple[dict, dict]:
     """
     Load a checkpoint, detect its model type, run inference on the held-out
@@ -831,6 +837,9 @@ def run_inference(
                       ``"shuffle"`` 按样本打乱。E2/E3 诊断靠它复用同一份 ckpt。
     geo_mode        : 仅带几何支线的 ckpt（``model.geometry.mode != "none"``）有效；
                       ``"gt"`` 用真值几何量、``"zero"`` 置零、``"shuffle"`` 按样本打乱。
+    use_frame_cache : 是否使用 ckpt 内嵌 config 里的整句帧缓存路径。ckpt 里的路径来自
+                      训练机器，换机器时可能不存在；``False`` 时把 ``data.frame_cache`` /
+                      ``data.timit_frame_cache`` 置 None，强制走 PNG 路径。
 
     Model-family detection order
     ────────────────────────────
@@ -885,6 +894,12 @@ def run_inference(
         weights_only=False,  # checkpoint 内含嵌套 config 等普通对象，显式关闭 weights_only
     )
     config = ckpt["config"]
+    if not use_frame_cache:
+        # 深拷贝：ckpt 里的 config 会被写进 meta 并随结果缓存下去，不能就地改
+        config = copy.deepcopy(config)
+        config.get("data", {}).pop("frame_cache", None)
+        config.get("data", {}).pop("timit_frame_cache", None)
+        print("[inference] 已禁用整句帧缓存，走 PNG 路径")
     classification_task = config["data"].get("classification_task") or ""
     active_tasks = _active_tasks(classification_task)
 
