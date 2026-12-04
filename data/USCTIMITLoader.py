@@ -21,6 +21,9 @@
   vowel_backness 的 ``-100`` 规则）与 ``__getitem__`` 全部沿用基类，保证与 USC-16 同口径；
 - 不做标签文件解析：DataFrame 由 ``data/timit_prepare.py`` 构建。
 
+可选加速：传 ``frame_cache``（``data/build_frame_cache --out``）时取帧与音频都走
+整句帧缓存，本类的三个覆盖方法直接委托给基类的缓存分支。
+
 线程/生命周期：每个 ``DataLoader`` worker 持有自己的数据集副本，因此缓存与统计都是
 进程私有、无需加锁；:func:`_decode_mono_resampled` 本身**不做任何缓存**，有界缓存语义
 完全由 :meth:`USCTIMITDataset._load_full_audio` 的 LRU 承担。
@@ -36,6 +39,7 @@ import numpy as np
 import torch
 
 from data.USCAnnot16Loader import USCAnnot16Dataset
+from data.frame_cache import decode_mono_resampled
 
 #: 图像文件名 → 新帧号；必须命中结尾的 ``_<数字>.png``，否则抛 ValueError
 _FRAME_PATTERN = re.compile(r"_(\d+)\.png$")
@@ -81,6 +85,7 @@ class USCTIMITDataset(USCAnnot16Dataset):
         modalities=None,
         mask_values=None,
         geometry_cfg=None,
+        frame_cache=None,
     ):
         """构建 TIMIT 评估数据集。
 
@@ -108,6 +113,9 @@ class USCTIMITDataset(USCAnnot16Dataset):
                 不含 ``mask`` 时不读。
             geometry_cfg: ``model.geometry`` 配置块；透传给基类（几何量由 mask 推出，
                 因此要求 ``use_mask=True``）。不传时样本键集合与旧版一致。
+            frame_cache: 可选的整句帧缓存目录（``data.build_frame_cache --out``）。
+                非 None 时取帧与音频都走基类的缓存分支，本类的
+                ``_audit_mask_coverage`` 被基类的 ``check_compat`` 取代。
 
         Note:
             ``train`` / ``data_augment`` / ``untrained_*`` 被固定为评估语义，不接受外部传入。
@@ -130,6 +138,7 @@ class USCTIMITDataset(USCAnnot16Dataset):
             modalities=modalities,
             mask_values=mask_values,
             geometry_cfg=geometry_cfg,
+            frame_cache=frame_cache,
         )
 
         # 基类在 window_frames>1 时会静默丢掉窗口越界的首尾帧，这里把差值记下来并在构造时
@@ -148,7 +157,8 @@ class USCTIMITDataset(USCAnnot16Dataset):
         # mask 模式：本地 mask 只覆盖部分被试，构造期就查清并报错，
         # 不要等跑到第 N 个 batch 才在 Image.open 里抛 FileNotFoundError。
         # 几何支线由构造器保证「geometry_cfg 非空 ⇒ use_mask=True」，所以这里不必重复判
-        if self.use_mask:
+        # 帧缓存启用时这件事已由 FrameCache.check_compat 用逐帧存在性标记做完
+        if self.use_mask and self._frame_cache is None:
             self._audit_mask_coverage()
 
     # ------------------------------------------------------------------
@@ -241,7 +251,12 @@ class USCTIMITDataset(USCAnnot16Dataset):
             因此这里逐帧调用 ``_load_image`` 即可，无需共享仿射参数。
             ``use_mask=True`` 时改由基类的 ``_load_image_mask_window`` 接管：它需要把
             图像与 mask 放在同一个循环里读才能共用仿射参数，而本类覆盖的这份实现做不到。
+            启用帧缓存时整个方法委托给基类：缓存分支按帧号切 memmap，根本不碰文件名，
+            本类改写帧号的逻辑因此成了多余的一层。
         """
+        if self._frame_cache is not None:
+            return super()._load_image_window(row, center_idx)
+
         if self.use_mask:
             return self._load_image_mask_window(row, center_idx)
 
@@ -272,7 +287,12 @@ class USCTIMITDataset(USCAnnot16Dataset):
         Note:
             覆盖基类的无条件永久缓存：TIMIT 全量 wav 解码后约 1GB/进程，每个 worker
             各持一份会占用数 GB。LRU 上界由 ``audio_cache_size`` 控制。
+            启用帧缓存时音频已在 ``audio.f32`` 里，直接交给基类的缓存分支（不再解码，
+            也不再进 LRU）。
         """
+        if self._frame_cache is not None:
+            return super()._load_full_audio(audio_path)
+
         if not self.cache_audio:
             return _decode_mono_resampled(audio_path, self.target_sample_rate)
 
@@ -289,10 +309,10 @@ class USCTIMITDataset(USCAnnot16Dataset):
 
 
 def _decode_mono_resampled(audio_path: str, target_sample_rate: int) -> np.ndarray:
-    """解码 wav 为单声道 float32 波形并重采样到目标采样率。
+    """本类 LRU 用的句内解码器：单声道 float32 + 重采样到目标采样率。
 
     Args:
-        audio_path: wav 路径（任意 torchaudio 支持的格式）。
+        audio_path: wav 路径（任意 ``torchaudio`` 支持的格式）。
         target_sample_rate: 目标采样率（Hz）；与文件采样率不同时用
             ``torchaudio.transforms.Resample`` 重采样。
 
@@ -303,23 +323,12 @@ def _decode_mono_resampled(audio_path: str, target_sample_rate: int) -> np.ndarr
         RuntimeError: 文件无法解码时由 ``torchaudio.load`` 抛出。
 
     Note:
-        逻辑与 ``USCAnnot16Dataset._load_full_audio`` 的解码部分保持一致（多声道取均值 →
-        重采样 → squeeze → numpy）。单独抽成模块函数是为了让 TIMIT 数据集能在不改基类的
-        前提下换掉缓存策略；**它自己不带缓存**，由 ``_load_full_audio`` 做 LRU。
+        纯转发，无额外行为：实体在 :func:`data.frame_cache.decode_mono_resampled`。
+        帧缓存构建脚本、``--verify`` 抽检与这里共用同一份实现，否则「缓存里的波形」与
+        「现场解码的波形」会变成两份各自漂移的代码。本函数自己**不带缓存**，LRU 由
+        :meth:`USCTIMITDataset._load_full_audio` 做。
     """
-    import torchaudio  # 延迟导入：仅在实际读音频时才需要 torchaudio 后端
-
-    waveform, sample_rate = torchaudio.load(audio_path)
-    if waveform.shape[0] > 1:
-        waveform = waveform.mean(dim=0, keepdim=True)  # 多声道 → 单声道
-
-    if sample_rate != target_sample_rate:
-        waveform = torchaudio.transforms.Resample(
-            orig_freq=sample_rate,
-            new_freq=target_sample_rate,
-        )(waveform)
-
-    return waveform.squeeze(0).cpu().numpy().astype(np.float32)
+    return decode_mono_resampled(audio_path, target_sample_rate)
 
 
 __all__ = ["USCTIMITDataset"]

@@ -14,6 +14,7 @@ import torchvision.transforms as T
 import torchvision.transforms.functional as F
 import torchaudio
 
+from data.frame_cache import FrameCache, frame_key
 from data.mask_geometry import frame_geometry, resolve_feature_cfg, window_geometry
 from data.slice_audio import extract_audio_segment
 
@@ -31,6 +32,11 @@ class USCAnnot16Dataset(Dataset):
     给了 ``geometry_cfg`` 时还会多返回键 ``"geometry"``（``[T, 48]`` 的逐帧几何量，
     见 ``data/mask_geometry.py``）。几何量必须由 mask 推出，所以它与 ``mask`` 模态绑定。
 
+    给了 ``frame_cache`` 时改从整句帧缓存（``data/frame_cache.py``）切窗口，不再逐个
+    ``Image.open`` / 解码 wav；返回的张量与 PNG 路径**逐位相同**（含训练期的
+    ``Random_Affine`` / ``random_time_shift`` / VTLP / pitch shift，因为缓存分支不增减、
+    不重排任何 RNG 调用）。
+
     模态按需加载（``modalities``）：只读取被请求的模态，未请求的键不会出现在样本里。
     帧集合与模态无关——边界帧裁剪只看 ``window_frames``（图像窗口要能凑齐 T 帧），
     与音频无关：音频窗口在句首/句尾由 ``data/slice_audio.py`` 零填充合法存在。
@@ -43,6 +49,8 @@ class USCAnnot16Dataset(Dataset):
         mask_values: ``use_mask=True`` 时的 4 个器官灰度值，顺序即 one-hot 通道顺序。
         geometry_cfg: ``model.geometry`` 配置块（或只含 ``dist_topk`` / ``smooth_kernel`` /
             ``velocity`` 的子字典）；``None`` 表示不算几何量。
+        frame_cache: 整句帧缓存目录（``data.build_frame_cache --out``）；``None`` 表示
+            走原始 PNG / wav 路径。目录不存在或参数对不上直接 ``ValueError``，不静默回退。
     """
 
     # 取邻帧用的文件名规则：类属性而非硬编码，USC-TIMIT 子类覆盖它们即可换命名习惯。
@@ -70,6 +78,7 @@ class USCAnnot16Dataset(Dataset):
         modalities=None,
         mask_values=None,
         geometry_cfg=None,
+        frame_cache=None,
     ):
         """扫描 df、裁剪边界帧、按需准备 mask LUT 与几何配置。
 
@@ -90,10 +99,13 @@ class USCAnnot16Dataset(Dataset):
                 None 表示按旧语义（image + audio，``use_mask`` 为真时再加 mask）。
             mask_values: ``mask`` 在模态里时的 4 个器官灰度值，顺序即 one-hot 通道顺序。
             geometry_cfg: ``model.geometry`` 块；非 None 时要求模态含 ``mask``。
+            frame_cache: 可选的整句帧缓存目录；非 None 时
+                :meth:`_setup_frame_cache` 在建完 df 之后打开并核对它。
 
         Raises:
             ValueError: 缺必需列、``modalities`` 与 ``use_mask`` 矛盾、
-                ``geometry_cfg`` 缺 ``mask`` 模态、或 ``mask`` 缺 ``mask_values``。
+                ``geometry_cfg`` 缺 ``mask`` 模态、``mask`` 缺 ``mask_values``，或帧缓存
+                与本数据集参数不兼容。
             RuntimeError: 过滤 / 裁剪后没有任何样本。
         """
         self.df = dataframe.reset_index(drop=True)
@@ -105,6 +117,9 @@ class USCAnnot16Dataset(Dataset):
         self.cache_audio = cache_audio
         self.audio_cache = {}
         self.data_root = None
+        # 整句帧缓存（阶段 B）：None 表示走原始 PNG / wav 路径；真正的打开放在构造器末尾，
+        # 因为兼容性核对需要已过滤 / 已裁剪的 df
+        self._frame_cache = None
         # 模态：给了 modalities 就以它为准；use_mask 只是没给 modalities 时的旧别名
         if modalities is None:
             self.modalities = frozenset(
@@ -222,6 +237,41 @@ class USCAnnot16Dataset(Dataset):
         # 放在 _setup_mask_input() 之后：解析参数不依赖 LUT，但依赖 mask_values 已校验
         if geometry_cfg is not None:
             self.geometry_cfg = resolve_feature_cfg(geometry_cfg)
+
+        # 帧缓存必须最后接：上面几步会过滤 / 裁剪 df、派生 mask_path，而 check_compat
+        # 要按最终的 df 核对句子覆盖与最大帧号
+        if frame_cache is not None:
+            self._setup_frame_cache(frame_cache)
+
+    # ------------------------------------------------------------------
+    # 整句帧缓存（阶段 B）
+    # ------------------------------------------------------------------
+    def _setup_frame_cache(self, root) -> None:
+        """打开整句帧缓存并与本数据集的 df 做一次兼容性核对。
+
+        放在构造器末尾（df 已过滤 / 裁剪、mask_path 已派生）调用，把缓存过期 /
+        参数不一致 / mask 覆盖不全这类问题提前到启动期。
+
+        Args:
+            root: 缓存目录，需含 ``meta.json`` 与 ``index.json``。
+
+        Raises:
+            ValueError: 目录未构建、schema / 参数不符、句子或 mask 覆盖不全。
+        """
+        cache = FrameCache.open(root)
+        # 只看本 loader 实际会访问的句子：未参与本折的句子不需要覆盖
+        max_frames = self.df.groupby(["subject", "task"])["frame_idx"].max()
+        key_max_frame = {
+            frame_key(subject, task): int(max_frame)
+            for (subject, task), max_frame in max_frames.items()
+        }
+        cache.check_compat(
+            image_size=self.image_size,
+            target_sample_rate=self.target_sample_rate,
+            need=self.modalities,
+            key_max_frame=key_max_frame,
+        )
+        self._frame_cache = cache
 
     # ------------------------------------------------------------------
     # mask 输入（灰度值 → 类别 id 的查表与路径派生）
@@ -379,11 +429,29 @@ class USCAnnot16Dataset(Dataset):
         return angle, translate, scale, shear
 
     def _load_image_window(self, row, center_idx):
-        """Load T frames centered at center_idx -> [T, C, H, W] (or [C, H, W] for T=1)."""
+        """读取以 ``center_idx`` 为中心的图像窗口（``window_frames=1`` 时无时间维）。
+
+        Args:
+            row: DataFrame 的一行，需含 ``image_path``（``use_mask`` 时还需 ``mask_path``）
+                与 ``subject`` / ``task``（缓存分支拼 key 用）。
+            center_idx: 窗口中心帧号；``random_time_shift`` 平移后的值，与音频 / 几何量共用。
+
+        Returns:
+            ``float32``：``window_frames > 1`` 时 ``[T, C, H, W]``，否则 ``[C, H, W]``；
+            ``C`` 在 ``use_mask`` 时为 7，否则 3。
+
+        Note:
+            三条路径返回值逐位相同，差别只在 I/O：``use_mask`` 交给
+            :meth:`_load_image_mask_window`（图像 / mask 必须同一循环才能共用仿射）、
+            配了缓存交给 :meth:`_load_cached_image_window`、否则走 PNG。
+        """
         if self.use_mask:
             # mask 模式：图像与 mask 必须共用同一组窗口中心、同一组仿射参数，
             # 所以必须在同一个循环里读，不能复用下面的单路实现
             return self._load_image_mask_window(row, center_idx)
+
+        if self._frame_cache is not None:
+            return self._load_cached_image_window(row, center_idx)
 
         if self.window_frames <= 1:
             if center_idx == int(row["frame_idx"]):
@@ -410,6 +478,48 @@ class USCAnnot16Dataset(Dataset):
                 img = F.affine(img, angle, translate, scale, shear)
             frames.append(img)
         return torch.stack(frames, dim=0)
+
+    def _load_cached_image_window(self, row, center_idx):
+        """从整句帧缓存取图像窗口（不读 PNG，结果与 PNG 路径逐位相同）。
+
+        为什么能逐位相同：缓存里的 uint8 就是 PNG 路径 ``T.Resize`` 之后的像素，而
+        ``ToTensor`` 的 ``/255`` 与 ``Grayscale(3)`` 的通道复制都是逐元素运算；仿射是
+        最近邻，先除 255 再采样与先采样再除 255 得到同一批浮点数。
+
+        Args:
+            row: DataFrame 的一行，需含 ``subject`` / ``task``。
+            center_idx: 窗口中心帧号。
+
+        Returns:
+            ``float32``：``window_frames > 1`` 时 ``[T, 3, H, W]``（contiguous），否则 ``[3, H, W]``。
+
+        Note:
+            RNG 不变量：不增减、不重排任何 RNG 调用（窗口 >1 用 ``_sample_window_affine``，
+            单帧用 ``self._random_affine``）。
+        """
+        half = self._half
+        frames_u8 = self._frame_cache.image_window(
+            frame_key(row["subject"], row["task"]), center_idx, half
+        )
+
+        # 单帧：与 PNG 路径一样把 torchvision 的 RandomAffine 作用在 [3, H, W] 浮点张量上
+        if self.window_frames <= 1:
+            img = torch.from_numpy(frames_u8[0]).float().div_(255.0)  # [H, W]，等价 ToTensor
+            # expand 而非 repeat：通道维是广播视图，RandomAffine 内部会拷贝成真实 3 通道
+            img = img.unsqueeze(0).expand(3, -1, -1)
+            if self._random_affine is not None:
+                return self._random_affine(img)
+            return img.contiguous()
+
+        affine_params = self._sample_window_affine()
+        frames = torch.from_numpy(frames_u8)  # uint8 [T, H, W]（memmap 视图，不可原地写）
+        if affine_params is not None:
+            angle, translate, scale, shear = affine_params
+            # 对 [T, H, W] 一次仿射：torchvision 把 3 维输入当成 [C, H, W]，结果仍为 uint8
+            frames = F.affine(frames, angle, translate, scale, shear)
+        # .float() 会拷贝，因此 memmap 不被原地除 255；通道维 expand 后由 contiguous 落实
+        frames = frames.float().div_(255.0).unsqueeze(1).expand(-1, 3, -1, -1)
+        return frames.contiguous()
 
     # ------------------------------------------------------------------
     # mask 窗口读取（use_mask=True 专用）
@@ -529,7 +639,11 @@ class USCAnnot16Dataset(Dataset):
         Note:
             图像与 mask 共用 ``_sample_window_affine()`` 采样的同一组参数；mask 先对
             **类别 id** 做 NEAREST 仿射再 one-hot，保证器官互斥、不出现插值中间值。
+            配了帧缓存时整段交给 :meth:`_load_cached_image_mask_window`，返回值逐位相同。
         """
+        if self._frame_cache is not None:
+            return self._load_cached_image_mask_window(row, center_idx)
+
         affine_params = self._sample_window_affine()
         frames = []
         for offset in range(-self._half, self._half + 1):
@@ -557,10 +671,70 @@ class USCAnnot16Dataset(Dataset):
         out = torch.stack(frames, dim=0)
         return out if self.window_frames > 1 else out[0]
 
+    def _load_cached_image_mask_window(self, row, center_idx):
+        """从整句帧缓存取图像 + mask 窗口（不读 PNG，结果与 PNG 路径逐位相同）。
+
+        一致性靠三点：缓存里的图像是 ``T.Resize`` 之后的 uint8、mask 是 ``NEAREST``
+        缩放后的原始灰度（查表在读取端对 ``[T, H, W]`` 一次做完）、仿射是最近邻，
+        对整窗口一次做与逐帧做像素完全一样。
+
+        Args:
+            row: DataFrame 的一行，需含 ``subject`` / ``task``。
+            center_idx: 窗口中心帧号。
+
+        Returns:
+            ``window_frames > 1`` 时 ``[T, 7, H, W]``，否则 ``[7, H, W]``；通道顺序：
+            前 3 为灰度复制，后 4 为器官 one-hot（对应 ``data.mask_values`` 顺序）。
+
+        Note:
+            RNG 不变量：先调 ``_sample_window_affine()``（与 PNG 路径同位置），之后无 RNG。
+        """
+        affine_params = self._sample_window_affine()
+        key = frame_key(row["subject"], row["task"])
+        half = self._half
+        image_u8 = self._frame_cache.image_window(key, center_idx, half)
+        # 查表得到类别 id（fancy indexing 会拷贝一份，之后的仿射不会污染 memmap）
+        mask_ids = self._mask_lut[self._frame_cache.mask_window(key, center_idx, half)]
+
+        images = torch.from_numpy(image_u8)   # uint8 [T, H, W]
+        ids = torch.from_numpy(mask_ids)      # uint8 [T, H, W]，取值 0..4
+        if affine_params is not None:
+            angle, translate, scale, shear = affine_params
+            # 对 [T, H, W] 一次仿射（torchvision 把 3 维输入当 [C, H, W]），与逐帧结果相同
+            images = F.affine(images, angle, translate, scale, shear)
+            # 填充值 0 = 背景；mask 用 NEAREST，避免插值出并不存在的类别 id
+            ids = F.affine(
+                ids, angle, translate, scale, shear,
+                interpolation=F.InterpolationMode.NEAREST, fill=0,
+            )
+
+        # 5 类 = 背景 + 4 个器官；丢掉背景通道后转成 [T, 4, H, W]
+        onehot = torch.nn.functional.one_hot(ids.long(), 5)[..., 1:]
+        onehot = onehot.permute(0, 3, 1, 2).float()
+        # .float() 已拷贝，memmap 不会被原地除 255；通道维原地 expand 后由 cat 落实
+        gray = images.float().div_(255.0).unsqueeze(1).expand(-1, 3, -1, -1)
+        out = torch.cat([gray, onehot], dim=1)
+        return out if self.window_frames > 1 else out[0]
+
     # ------------------------------------------------------------------
-    # Audio loading (unchanged)
+    # 音频读取（现场解码，或从帧缓存切 memmap）
     # ------------------------------------------------------------------
     def _load_full_audio(self, audio_path):
+        """读取整段单声道波形（重采样到 ``target_sample_rate``），带路径缓存。
+
+        Args:
+            audio_path: wav 路径；同一句的所有帧共享同一个 path。
+
+        Returns:
+            float32 ``[num_samples]``；可能是缓存中的共享数组或 memmap 切片，
+            调用方不得原地修改。
+
+        Note:
+            配了帧缓存时直接返回 ``audio.f32`` 切片，不再解码也不再进 ``audio_cache``。
+        """
+        if self._frame_cache is not None:
+            return self._frame_cache.audio_by_path(audio_path)
+
         if self.cache_audio and audio_path in self.audio_cache:
             return self.audio_cache[audio_path]
 

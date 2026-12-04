@@ -34,6 +34,11 @@ MODALITIES = ("image", "audio", "mask")
 #: 配置键名
 MODALITIES_KEY = "modalities"
 
+#: 整句帧缓存目录（阶段 B）：null / 缺省 = 走原始 PNG + wav 路径
+FRAME_CACHE_KEY = "frame_cache"
+#: USC-TIMIT 专用帧缓存目录；只有 ``--eval-sets timit`` 会读它
+TIMIT_FRAME_CACHE_KEY = "timit_frame_cache"
+
 # 已废弃的 mask 开关键：只出现在历史 YAML 与历史 checkpoint 的内嵌 config 里
 #: 训练与验证阶段读的键（历史语义）
 MASK_FLAG_TRAIN = "train_mask"
@@ -41,6 +46,35 @@ MASK_FLAG_TRAIN = "train_mask"
 MASK_FLAG_EVAL = "eval_mask"
 #: 更早的旧键：曾同时控制训练与评估
 MASK_FLAG_LEGACY = "use_mask"
+
+
+def resolve_frame_cache(cfg_data: dict, key: str = FRAME_CACHE_KEY):
+    """读取帧缓存目录配置（未配置时返回 None = 走 PNG 路径）。
+
+    Args:
+        cfg_data: 完整配置的 ``data`` 块（YAML 或 ckpt 内嵌的历史 config）。
+        key: 要读的键，``frame_cache`` 或 ``timit_frame_cache``。
+
+    Returns:
+        缓存目录字符串；``None`` 表示不启用缓存。
+
+    Raises:
+        ValueError: 值既不是路径也不是表示“关闭”的空值（写成了数字 / 列表等）时抛出。
+
+    Note:
+        空值兼容 ``null`` / ``False`` / ``""`` 三种写法：YAML 里 ``off`` 会被解析成布尔
+        ``False``（与 ``data.geometry.mode`` 同一个坑），这里直接当作关闭而不是报错。
+        目录**存不存在**不在这里判：那一步由
+        :meth:`data.frame_cache.FrameCache.open` 在数据集构造时做，报错信息里带重建命令。
+    """
+    value = cfg_data.get(key)
+    if value is None or value is False or value == "":
+        return None
+    if not isinstance(value, (str, Path)):
+        raise ValueError(
+            f"data.{key} 必须是缓存目录字符串（或 null 表示关闭），实际得到: {value!r}"
+        )
+    return str(value)
 
 
 def resolve_mask_flags(cfg_data: dict) -> tuple[bool, bool]:
@@ -434,6 +468,8 @@ def create_dataloader(
         与新的字典写法；``drop_last`` 仅在 train 上生效，供需要 batch 内负样本的对比学习使用。
         ``model.geometry.mode != "none"`` 时 batch 会多一个 ``geometry`` 键（``[B, T, 48]``），
         由 :func:`resolve_geometry_cfg` 判定。
+        ``data.frame_cache`` 非空时数据集改从整句帧缓存切片（输出与 PNG 路径逐位相同），
+        缓存目录不存在 / 参数对不上会在构造数据集时直接报错，不静默回退。
     """
     # 阶段缺省与一致性：train=True 配 phase="val" 一律视为写错
     if phase is None:
@@ -494,6 +530,8 @@ def create_dataloader(
         mask_values=cfg_data.get("mask_values"),
         # 几何特征（model.geometry.mode != "none"）：多返回一个 "geometry" 键
         geometry_cfg=resolve_geometry_cfg(config),
+        # 整句帧缓存（阶段 B）：null / 缺省时走原始 PNG + wav 路径
+        frame_cache=resolve_frame_cache(cfg_data),
         )
     
 
@@ -581,6 +619,8 @@ def create_timit_dataloader(dataframe, config: dict) -> DataLoader:
         模态固定按评估阶段解析（``data.modalities.eval``）：TIMIT 只出现在评估链路，
         因此不需要覆盖参数；历史 ckpt 靠旧键兼容映射。
         ``model.geometry.mode != "none"`` 时 batch 多一个 ``geometry`` 键，与训练侧同源。
+        ``data.timit_frame_cache`` 非空时取帧与音频都走帧缓存（与 ``data.frame_cache``
+        分开配，因为跨域评估通常只用本项目自己的缓存而训练集用另一份）。
     """
     cfg_data = config["data"]
     cfg_img = config["model"]["image_encoder"]
@@ -600,6 +640,7 @@ def create_timit_dataloader(dataframe, config: dict) -> DataLoader:
         modalities=resolve_modalities(cfg_data, "eval"),
         mask_values=cfg_data.get("mask_values"),
         geometry_cfg=resolve_geometry_cfg(config),
+        frame_cache=resolve_frame_cache(cfg_data, TIMIT_FRAME_CACHE_KEY),
     )
 
     return DataLoader(

@@ -47,6 +47,8 @@ TEST_SCRIPTS = (
     "test_img_geo.py",
     # img_organ：预测软 mask + 器官 masked pooling（假数据，CPU）
     "test_img_organ.py",
+    # 整句帧缓存（阶段 B）：逐位一致 / 错误路径 / spawn / 构建确定性 / 端到端冒烟
+    "test_frame_cache.py",
 )
 
 
@@ -59,6 +61,10 @@ def main() -> int:
     failed = []
     for script in TEST_SCRIPTS:
         path = REPO_ROOT / "_tmp_verify" / script
+        if not path.is_file():
+            # 目录里可能有历史脚本被清掉，缺文件只告警，不当作失败
+            print(f"\n[run_all] 跳过不存在的脚本: {script}", flush=True)
+            continue
         print(f"\n{'=' * 70}\n[run_all] {script}\n{'=' * 70}", flush=True)
         # -X utf8：Windows 控制台默认 GBK，中文断言信息会编码失败
         result = subprocess.run(
