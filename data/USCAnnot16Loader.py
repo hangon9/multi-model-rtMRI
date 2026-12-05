@@ -82,6 +82,7 @@ class USCAnnot16Dataset(Dataset):
         use_mask: bool = False,
         modalities=None,
         mask_values=None,
+        mask_channels: bool = True,
         geometry_cfg=None,
         frame_cache=None,
     ):
@@ -103,6 +104,10 @@ class USCAnnot16Dataset(Dataset):
             modalities: 要加载的模态集合，元素取自 ``{"image", "audio", "mask"}``；
                 None 表示按旧语义（image + audio，``use_mask`` 为真时再加 mask）。
             mask_values: ``mask`` 在模态里时的 4 个器官灰度值，顺序即 one-hot 通道顺序。
+            mask_channels: mask 是否拼成图像的 4 个通道。``False`` 时仍读 mask（算几何量与
+                可审计性），但图像窗口只有 3 通道；要求 ``model.geometry.mode != "none"``，
+                否则 mask 将成为“读了没人用”的纯开销（该约束在
+                ``data/splits.py::resolve_mask_channels`` 里检查）。
             geometry_cfg: ``model.geometry`` 块；非 None 时要求模态含 ``mask``。
             frame_cache: 可选的整句帧缓存目录；非 None 时
                 :meth:`_setup_frame_cache` 在建完 df 之后打开并核对它。
@@ -141,6 +146,9 @@ class USCAnnot16Dataset(Dataset):
         # mask 输入开关就是「模态里有 mask」：mask 是 image 的后 4 通道，构建 LUT 需要
         # 整个 df（要派生 mask_path 列），所以真正的初始化放到末尾
         self.use_mask = "mask" in self.modalities
+        # mask 像素通道（image 的后 4 通道）与“读 mask 文件”是两件事：后者是几何量的原料。
+        # 缺 mask 时 mask_channels 无意义，归一为 False，免得下游误判成 7 通道。
+        self.use_mask_channels = bool(mask_channels) and self.use_mask
         self.mask_values = list(mask_values) if mask_values else None
         self._mask_lut = None
         # 几何支线：几何量由 mask 推出，没有 mask 就没有输入，配置冲突必须早失败
@@ -446,14 +454,16 @@ class USCAnnot16Dataset(Dataset):
 
         Returns:
             ``float32``：``window_frames > 1`` 时 ``[T, C, H, W]``，否则 ``[C, H, W]``；
-            ``C`` 在 ``use_mask`` 时为 7，否则 3。
+            ``C`` 在 ``use_mask_channels`` 时为 7，否则 3。
 
         Note:
-            三条路径返回值逐位相同，差别只在 I/O：``use_mask`` 交给
+            三条路径返回值逐位相同，差别只在 I/O：``use_mask_channels`` 交给
             :meth:`_load_image_mask_window`（图像 / mask 必须同一循环才能共用仿射）、
             配了缓存交给 :meth:`_load_cached_image_window`、否则走 PNG。
+            模态里有 mask 但 ``use_mask_channels=False``（mask 只用于算几何量）时走普通
+            3 通道路径：mask 由 :meth:`_load_geometry_window` 单独读（原分辨率）。
         """
-        if self.use_mask:
+        if self.use_mask_channels:
             # mask 模式：图像与 mask 必须共用同一组窗口中心、同一组仿射参数，
             # 所以必须在同一个循环里读，不能复用下面的单路实现
             return self._load_image_mask_window(row, center_idx)
@@ -795,18 +805,25 @@ class USCAnnot16Dataset(Dataset):
     # Random time shift（图像窗口中心 + 音频 roll 量）
     # ------------------------------------------------------------------
     def _sample_shift(self, row) -> tuple[int, int]:
-        """采样时间平移，返回 ``(平移后的窗口中心帧号, 音频 roll 采样点数)``。
+        """采样时间平移，返回 ``(窗口中心帧号, 窗口中心位移采样数)``。
 
         Args:
             row: DataFrame 的一行，需含 ``subject`` / ``task`` / ``frame_idx``。
 
         Returns:
-            ``center_idx`` 是图像 / mask / 几何窗口的中心帧；``shift_samples`` 是音频需要
-            roll 的采样点数（可为负，0 表示不平移）。
+            ``center_idx`` 是图像 / mask / 几何窗口的中心帧；``center_shift_samples`` 是该
+            中心相对原帧的位移（单位采样，可为负，0 表示不平移）。
 
         Note:
             无论本 loader 是否加载音频都会调用：随机数消费位置固定，音频开关不能改变
             图像窗口的平移序列。``random_time_shift <= 0`` 时不消费随机数（与旧实现一致）。
+
+            返回的是**窗口中心的位移**；``torch.roll`` 吃的是“内容延迟量”，方向相反，
+            调用方必须取相反数（见 ``__getitem__``）。
+
+            已知限制：``window_frames == 1`` 时 ``|位移|`` 恰等于单帧采样数，roll 退化成整窗
+            循环（恒等），音频实际不平移；``window_frames > 1`` 时 roll 会把移出窗口的样本
+            从另一端绕回，窗口内有 ``|位移|/窗口长度`` 的部分来自旧窗口边缘。
         """
         frame_idx = int(row["frame_idx"])
         max_f = self._max_frame.get((row["subject"], row["task"]), frame_idx)
@@ -924,10 +941,12 @@ class USCAnnot16Dataset(Dataset):
             audio_segment = self._apply_pitch_shift(audio_segment)
 
         # ── 时间平移：无条件采样（随机数消费与模态无关），只把 roll 施加到音频 ──
-        # center_idx 同时决定音频 roll 量与图像 / mask / 几何窗口中心，保证三者对齐
-        center_idx, shift_samples = self._sample_shift(row)
-        if audio_segment is not None and shift_samples:
-            audio_segment = torch.roll(audio_segment, shifts=shift_samples)
+        # center_idx 同时决定图像 / mask / 几何窗口中心，保证三者对齐
+        center_idx, center_shift_samples = self._sample_shift(row)
+        if audio_segment is not None and center_shift_samples:
+            # roll(x, +s) 是“内容延迟 s 个采样”（窗口向 -s 方向滑）；要让音频窗口跟图像
+            # 窗口朝同一方向移动，位移必须取相反数
+            audio_segment = torch.roll(audio_segment, shifts=-center_shift_samples)
 
         # ── 图像（含 mask 通道）与几何量：几何量只读 mask，不依赖 image ──
         image = (
