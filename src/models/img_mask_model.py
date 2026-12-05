@@ -52,23 +52,33 @@ class ResNet50MaskEncoder(ResNet50Encoder):
         freeze_layers: 与 `ResNet50Encoder` 同义：`0` 全可训、`n` 冻结前 n 个 stage、
             `-1` 整体冻结。`-1` 被拒——整体冻结会让新加的 `mask_conv` 成为唯一可训参数却
             又冻结了它的上游，等于用随机初始化的 mask 权重打满训练。
-        mask_channels: mask 输入通道数，固定 4（4 个器官 one-hot）。
+        mask_channels: mask 输入通道数：`len(data.mask_values)`（add_mask 开启）或 `0`。`0` 表示
+            本 run 不把 mask 当像素输入（mask 只用于算几何量，即 ``data.add_mask: false``）：
+            此时**不创建** ``mask_conv``，结构与普通图像编码器完全相同，
+            ``forward`` 的 ``mask`` 形参被忽略。
 
     Raises:
-        ValueError: `freeze_layers == -1` 时抛出。
+        ValueError: `freeze_layers == -1`（且 mask_channels > 0）时抛出。
 
     Note:
         `mask_conv` 的 kernel/stride/padding 从 `conv1` 复制，输出通道数才与 `conv1` 相同、
         可以直接相加；`bias=False` 与 `conv1` 一致，偏置由紧随其后的 `bn1` 承担。
+        `mask_channels == 0` 时不建 `mask_conv`，所以参数名与 img baseline 的编码器逐字相同
+        （可以直接载 baseline 权重、``strict=True``）。
     """
 
     def __init__(self, pretrained=True, freeze_layers=0, mask_channels=4, **_):
-        if int(freeze_layers) == -1:
+        if int(freeze_layers) == -1 and int(mask_channels) > 0:
             raise ValueError(
                 "mask 输入与 freeze_layers=-1（整体冻结）冲突："
                 "整体冻结时 mask_conv 会成为唯一可训参数，训练失去意义"
             )
         super().__init__(pretrained=pretrained, freeze_layers=freeze_layers)
+        self.mask_channels = int(mask_channels)
+
+        if self.mask_channels <= 0:
+            self.mask_conv = None
+            return
 
         conv1 = self.resnet.conv1
         self.mask_conv = nn.Conv2d(
@@ -83,12 +93,13 @@ class ResNet50MaskEncoder(ResNet50Encoder):
         # 之后由梯度把 mask 信息逐步注入，等价于「以 baseline 权重热启动」
         nn.init.zeros_(self.mask_conv.weight)
 
-    def forward(self, gray, mask, return_hidden_states=False):
-        """逐帧编码灰度图 + mask。
+    def forward(self, gray, mask=None, return_hidden_states=False):
+        """逐帧编码灰度图（+ 可选 mask）。
 
         Args:
             gray: `[N, 3, H, W]` 灰度图（ViT 风格复制 3 通道，与 baseline 一致）。
-            mask: `[N, mask_channels, H, W]` 器官 one-hot（float32）。
+            mask: `[N, mask_channels, H, W]` 器官 one-hot（float32）；`mask_channels == 0`
+                时忽略（可为 None）。
             return_hidden_states: 与 `ResNet50Encoder` 保持同一接口；本编码器没有 transformer
                 层，恒返回 `[]`。
 
@@ -98,9 +109,14 @@ class ResNet50MaskEncoder(ResNet50Encoder):
         Note:
             这里手工展开 `resnet.forward`（`fc` 已被换成 `Identity`），因为 mask 一路必须插在
             `conv1` 与 `bn1` 之间；其余运算与 `ResNet50Encoder.forward` 完全相同。
+            `mask_channels == 0` 时 `mask_conv` 为 None，`conv1` 的输出直接进 `bn1`，
+            与 img baseline 逐元素一致。
         """
         resnet = self.resnet
-        x = resnet.bn1(resnet.conv1(gray) + self.mask_conv(mask))
+        x = resnet.conv1(gray)
+        if self.mask_conv is not None:
+            x = x + self.mask_conv(mask)
+        x = resnet.bn1(x)
         x = resnet.maxpool(resnet.relu(x))
         x = resnet.layer4(resnet.layer3(resnet.layer2(resnet.layer1(x))))
         pooled = torch.flatten(resnet.avgpool(x), 1)
@@ -108,16 +124,21 @@ class ResNet50MaskEncoder(ResNet50Encoder):
 
 
 class ImageMaskMultiheadClassifier(nn.Module):
-    """图像 + mask 双输入的 gated 4 头分类器（结构与 `ImageMultiheadClassifier` 一致）。
+    """图像 + mask（可选）+ 几何量（可选）的 gated 4 头分类器。
 
-    除 `image_encoder.mask_conv.weight` 外所有参数名与 `ImageMultiheadClassifier` 相同，因此
-    baseline 的 checkpoint 可以用 `strict=False` 载入（只缺 `mask_conv`），用于「mask 通道
-    置零后应等价于 baseline」的等价性测试。
+    `mask_channels > 0` 时除 `image_encoder.mask_conv.weight` 外所有参数名与
+    `ImageMultiheadClassifier` 相同，因此 baseline 的 checkpoint 可以用 `strict=False`
+    载入（只缺 `mask_conv`），用于「mask 通道置零后应等价于 baseline」的等价性测试；
+    `mask_channels == 0`（``data.add_mask: false``，mask 只用于算几何量）时没有
+    `mask_conv`，参数名与 baseline 逐字相同，可以 `strict=True` 载入 baseline 权重。
 
     Args:
         num_classes: 与 `ImageMultiheadClassifier` 同义；多任务模式用 18。
-        mask_channels: mask 输入通道数，固定 4。模型第一步按 `C - mask_channels` 切分通道，
-            所以必须与 `data.mask_values` 的长度一致。
+        mask_channels: mask 输入通道数：`len(data.mask_values)`（``data.add_mask: true``）
+            或 `0`。由 ``data/splits.resolve_mask_model_channels`` 从 ``data.add_mask`` 派生，
+            **不要**从 config 里直接拿。`0` 表示 mask 不作为像素输入，此时模型只吃
+            3 通道图像（+ 几何支线，若 `mode == "fuse"`）。第一步按 `C - mask_channels`
+            切分通道，所以必须与数据层实际给的通道数一致。
         mask_mode: 评估期诊断开关，`"gt"` 用真值 mask、`"zero"` 把 mask 置零、`"shuffle"`
             按样本整体打乱窗口内的 mask（保留窗口内部时间一致性）。只影响 forward，
             不参与选模。
@@ -244,23 +265,27 @@ class ImageMaskMultiheadClassifier(nn.Module):
         if channels != expected:
             raise ValueError(
                 f"输入通道数 {channels} 与 3+mask_channels={expected} 不一致；"
-                "请检查 data.modalities（train/val/eval 是否含 mask）/ data.mask_values "
-                "与 model.image_encoder.mask_channels"
+                "请检查 data.modalities（train/val/eval 是否含 mask）与 data.add_mask"
+                "（是否把 mask 拼成通道，通道数取 len(data.mask_values)）"
             )
 
         # 按通道切成灰度图与 mask：前面的 3 通道恒为图像，与 baseline 的输入逐元素相同
         gray = image[:, :, :3]
-        mask = image[:, :, 3:]
+        mask = image[:, :, 3:]      # mask_channels == 0 时是空张量，后面也不会被用
 
-        # 评估期诊断：置零 / 按样本整体打乱 mask（打乱保留窗口内的时间一致性）
-        if self.mask_mode == "zero":
-            mask = torch.zeros_like(mask)
-        elif self.mask_mode == "shuffle":
-            mask = mask[torch.randperm(batch, device=mask.device)]
+        # 评估期诊断：置零 / 按样本整体打乱 mask（打乱保留窗口内的时间一致性）。
+        # mask_channels == 0 时这两个开关是空操作（空张量怎么变都还是空）
+        if self.mask_channels > 0:
+            if self.mask_mode == "zero":
+                mask = torch.zeros_like(mask)
+            elif self.mask_mode == "shuffle":
+                mask = mask[torch.randperm(batch, device=mask.device)]
 
         feats = self.image_encoder(
             gray.reshape(batch * frames, 3, height, width),
-            mask.reshape(batch * frames, self.mask_channels, height, width),
+            mask.reshape(batch * frames, self.mask_channels, height, width)
+            if self.mask_channels > 0
+            else None,
         )
         feats = self.norm(feats).reshape(batch, frames, -1)
         pooled = self.temporal(feats)   # 时序聚合（中心帧读出）

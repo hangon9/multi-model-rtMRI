@@ -28,8 +28,11 @@ from data.splits import (
     create_dataloader,
     create_timit_dataloader,
     make_timit_test_set,
+    resolve_add_mask,
+    resolve_mask_model_channels,
     resolve_modalities,
 )
+from data.mask_geometry import resolve_geometry_mode
 
 
 NUM_CLASSES: dict[str, int] = {
@@ -78,9 +81,7 @@ MODEL_FAMILY_ALIASES: dict[str, str] = {
     "image":    "image",
     "multi":    "multimodal_fusion",
     "contrast": "contrastive",
-    # 图像 + 真值 mask 的 oracle 上界；`evaluate --model` 的 choices 由本字典派生
     "image_mask": "image_mask",
-    # 训练期 mask 做分割监督、推理只用图像（器官 masked pooling）
     "image_organ": "image_organ",
 }
 
@@ -439,7 +440,8 @@ def _build_image_mask_model(
 
     Args:
         config: checkpoint 内嵌配置；除图像族的键外还读
-            `model.image_encoder.mask_channels` / `img_size` 与 `model.geometry`。
+            `data.add_mask`（决定模型输入是 3 还是 3+len(mask_values) 通道）/ `img_size` 与
+            `model.geometry`。
         classification_task: "" 表示四头多任务，否则为单任务名。
         device: 建好模型随手 `.to(device)`。
 
@@ -454,12 +456,12 @@ def _build_image_mask_model(
         `mask_mode` / `geo_mode` 不在这里决定（默认 `gt`），由 :func:`run_inference` 在载入
         权重后设置，供诊断（置零 / 打乱）复用同一个 ckpt。
         两类模型的构造实参来自同一份 `_image_model_kwargs` + `mask_channels` + `geometry`，
-        与训练侧 `resolve_mask_model_params` 同源；否则 ``velocity`` 一改就会出现
-        「训练 48 维、推理 26 维」这种直到 ``load_state_dict`` 才暴露的错位。
+        与训练侧 `resolve_mask_model_params` 同源；否则 ``velocity`` / ``data.add_mask``
+        一改就会出现「训练 26 维、推理 48 维」或“通道数不符”这种直到 ``load_state_dict`` /
+        ``forward`` 才暴露的错位。
     """
     kwargs = _image_model_kwargs(config, classification_task)
-    img_cfg = config.get("model", {}).get("image_encoder", {})
-    kwargs["mask_channels"] = int(img_cfg.get("mask_channels", 4))
+    kwargs["mask_channels"] = resolve_mask_model_channels(config)
     geometry_cfg = resolve_geometry_config((config.get("model") or {}).get("geometry"))
     kwargs["geometry"] = geometry_cfg
     if geometry_cfg["mode"] == "only":
@@ -579,21 +581,49 @@ def _load_state(model: nn.Module, state_dict: dict, model_family: str) -> None:
     model.load_state_dict(matched, strict=True)
 
 
-#: 各族在评估期真正需要的模态；缺一个就建不了 loader / forward 会缺键
+#: 各族在评估期真正需要的模态；缺一个就建不了 loader / forward 会缺键。
+#: ``image_mask`` 的 mask 需求是**动态**的（add_mask 或几何支线需要才读），
 _FAMILY_REQUIRED_MODALITIES: dict[str, set[str]] = {
     "image": {"image"},
-    # 含 E2 / G0：几何量由 mask 推出，评估期也必须读到 mask
-    "image_mask": {"image", "mask"},
+    "image_mask": {"image"},
     "image_organ": {"image"},
     "audio": {"audio"},
-    # 音频只是训练期教师，推理只用图像分支
     "contrastive": {"image"},
     "multimodal_fusion": {"image", "audio"},
 }
 
 
+def _required_eval_modalities(config: dict, model_family: str) -> set[str] | None:
+    """算某个模型族在评估期的**实际**必需模态集合。
+
+    Args:
+        config: checkpoint 内嵌配置。
+        model_family: 模型族标签。
+
+    Returns:
+        必需模态集合；未知族返回 ``None``（放行）。
+
+    Note:
+        ``image_mask`` 族（E1 / G0 / E2 / 图像+几何量）是否要读 mask 取决于配置：
+        ``add_mask`` 为真（拼通道）或 ``model.geometry.mode != "none"``（算几何量）才需要；
+        两者都不成立时 mask 只是多余模态——退化为 img baseline，不报错（下层会告警）。
+    """
+    base = _FAMILY_REQUIRED_MODALITIES.get(model_family)
+    if base is None:
+        return None
+    if model_family != "image_mask":
+        return set(base)
+
+    add_mask = resolve_add_mask(config)
+    mode = resolve_geometry_mode((config.get("model") or {}).get("geometry"))
+    need = {"image"}
+    if add_mask or mode != "none":
+        need.add("mask")
+    return need
+
+
 def _require_eval_modalities(config: dict, model_family: str, checkpoint_path) -> None:
-    """校核评估期要加载的模态：必需的一个不能少，多出来的告警。
+    """校核评估期要加载的模态：必需的一个不能少，多出来的告警（不报错）。
 
     Args:
         config: checkpoint 内嵌配置。
@@ -604,11 +634,11 @@ def _require_eval_modalities(config: dict, model_family: str, checkpoint_path) -
         ValueError: 该族需要的模态没在 ``data.modalities.eval`` 里。
 
     Note:
-        必需模态表只是“能跑”的下界（G0 / E2 靠 mask 算几何量，所以归 ``image_mask`` 族）；
-        多余的模态只告警不裁剪——配置是唯一事实来源，静默裁剪会藏起配置错误。
+        必需模态表由 :func:`_required_eval_modalities` 按 ckpt 配置算（mask 只在真用得到时
+        才必需）；多余模态只告警不裁剪——配置是唯一事实来源，静默裁剪会藏起配置错误。
         历史 checkpoint 只有 ``data.use_mask`` / ``data.eval_mask``，旧键兼容映射会还原。
     """
-    need = _FAMILY_REQUIRED_MODALITIES.get(model_family)
+    need = _required_eval_modalities(config, model_family)
     if need is None:
         return
 

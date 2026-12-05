@@ -828,6 +828,148 @@ def test_fuse_run_inference(csv_path: Path, root: Path) -> None:
     print("[PASS] T8b E2 端到端 run_inference：gt / zero 两条路径")
 
 
+# ---------------------------------------------------------------------------
+# T9：data.add_mask: false（图像 + 几何量，mask 不进网络）
+# ---------------------------------------------------------------------------
+
+def test_add_mask_off(csv_path: Path, root: Path) -> None:
+    """``add_mask: false``：图像只 3 通道 + 几何量；模型不建 mask_conv；多余模态只告警。"""
+    import warnings
+
+    import pandas as pd
+
+    from data.splits import (
+        check_pipeline_modalities,
+        resolve_add_mask,
+        resolve_mask_model_channels,
+    )
+
+    config = _make_config(root, window_frames=5, geometry=_fuse_geometry_cfg())
+    config["data"]["add_mask"] = False
+
+    # ---- 派生：add_mask=false ⇒ 0 个 mask 通道（与模态无关） ----
+    assert resolve_add_mask(config) is False
+    assert resolve_mask_model_channels(config) == 0
+
+    # ---- 数据集：3 通道图像 + 几何量（mask 仍被读，用来算几何量） ----
+    dataset = USCAnnot16Dataset(
+        pd.read_csv(csv_path),
+        image_size=FAKE_IMG_SIZE,
+        window_frames=5,
+        train=False,
+        modalities={"image", "mask"},
+        mask_values=[1, 2, 3, 4],
+        add_mask=False,
+        geometry_cfg=config["model"]["geometry"],
+    )
+    sample = dataset[0]
+    assert sample["image"].shape == (5, 3, FAKE_IMG_SIZE, FAKE_IMG_SIZE), (
+        f"add_mask=false 时图像应为 3 通道，实际 {tuple(sample['image'].shape)}"
+    )
+    assert sample["geometry"].shape == (5, 48), "几何量必须仍然提供"
+
+    # ---- 模型：没有 mask_conv，参数名与 img baseline 逐字相同 ----
+    params = resolve_mask_model_params(config, "")
+    assert params["mask_channels"] == 0
+    model = ImageMaskMultiheadClassifier(**params)
+    assert model.image_encoder.mask_conv is None, "add_mask=false 时不应建 mask_conv"
+    assert not any(
+        k.startswith("image_encoder.mask_conv") for k in model.state_dict()
+    ), "state_dict 里不应出现 mask_conv"
+    from src.models.img_only_model import ImageMultiheadClassifier
+
+    baseline_keys = set(ImageMultiheadClassifier(
+        num_classes=18, img_size=FAKE_IMG_SIZE, clf_hidden_dim=8, dropout=0.0,
+        model_name="ResNet50", pretrained=False, temporal_type="none",
+    ).state_dict()) & set(model.state_dict())
+    # 除几何支线外，其余键与 baseline 完全一致
+    extra = {
+        k for k in model.state_dict()
+        if not k.startswith(("geometry.", "geo_fusion."))
+    } - baseline_keys
+    assert not extra, f"add_mask=false 时不应有 baseline 以外的参数：{sorted(extra)[:5]}"
+
+    # ---- forward：3 通道 + 几何量 ----
+    model.eval()
+    with torch.no_grad():
+        out = model(
+            image=torch.rand(2, 1, 3, 32, 32),
+            geometry=torch.randn(2, 1, 48),
+        )
+    assert out["pooled_embedding"].shape == (2, model.image_encoder.output_dim)
+
+    # ---- 语义：add_mask=false + mode=none ⇒ 退化为 img baseline，只告警不报错 ----
+    degenerate = _make_config(root, window_frames=5, geometry={"mode": "none"})
+    degenerate["data"]["add_mask"] = False
+    assert resolve_mask_model_channels(degenerate) == 0
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        check_pipeline_modalities(
+            degenerate,
+            {p: {"image"} for p in ("train", "val", "eval")},
+            "test_img_geo.py",
+        )
+    assert any("用不到的模态" in str(w.message) for w in caught), (
+        "多余模态（mask）应该只告警不报错"
+    )
+    # 评估端同理：image_mask 族在这个配置下不再要求 eval 读 mask
+    from src.eval.inference import _require_eval_modalities
+
+    degenerate["data"]["modalities"] = {p: ["image"] for p in ("train", "val", "eval")}
+    _require_eval_modalities(degenerate, "image_mask", "(fake ckpt)")   # 不应抛异常
+
+    # ---- 缺必需模态仍然报错 ----
+    missing = _make_config(root, window_frames=5, geometry=_fuse_geometry_cfg())
+    missing["data"]["modalities"] = {p: ["image"] for p in ("train", "val", "eval")}
+    try:
+        check_pipeline_modalities(
+            missing,
+            {p: {"image", "mask"} for p in ("train", "val", "eval")},
+            "test_img_geo.py",
+        )
+    except ValueError as exc:
+        assert "需要模态" in str(exc), f"错误信息应指出缺模态：{exc}"
+    else:
+        raise AssertionError("缺必需模态必须抛 ValueError")
+    print("[PASS] T9 add_mask=false：3 通道图像 + 几何量、无 mask_conv、多余模态只告警")
+
+
+def test_add_mask_off_run_inference(csv_path: Path, root: Path) -> None:
+    """图像+几何量的 ckpt 走完整 run_inference（族 image_mask，只用 3 通道）。"""
+    import pandas as pd
+
+    config = _make_config(root, window_frames=5, geometry=_fuse_geometry_cfg())
+    config["experiment_name"] = "img_geo_fuse_image"
+    config["data"]["add_mask"] = False
+
+    model = ImageMaskMultiheadClassifier(**resolve_mask_model_params(config, ""))
+    ckpt_path = root / "best_model_no_mask.pt"
+    torch.save(
+        {
+            "fold": 1,
+            "epoch": 1,
+            "model_state_dict": model.state_dict(),
+            "optimizer_state_dict": {},
+            "best_val_loss": 1.0,
+            "select_metric": "f1_mean",
+            "best_select_value": 0.0,
+            "config": config,
+        },
+        ckpt_path,
+    )
+
+    n_expected = len(
+        pd.read_csv(csv_path).query("subject == 'sub002' and task == 'bvt'")
+    ) - 4
+    results, meta = run_inference(ckpt_path, device="cpu", mode="unseen_speaker")
+    assert meta["model_family"] == "image_mask", f"模型族不对：{meta['model_family']}"
+    assert meta["geo_mode"] == "gt"
+    assert results["manner"]["preds"].shape == (n_expected,), (
+        f"预测数应为 {n_expected}，实际 {results['manner']['preds'].shape}"
+    )
+    print("[PASS] T9b 图像+几何量 ckpt 的 run_inference（3 通道输入）")
+
+
 class _ImageOnlyStub(torch.nn.Module):
     """假模型：只用图像的全局均值接分类头，``geometry`` 形参被接受但忽略。
 
@@ -948,6 +1090,8 @@ def main() -> int:
         test_g0_run_inference(csv_path, root)
         test_fuse_semantics()
         test_fuse_run_inference(csv_path, root)
+        test_add_mask_off(csv_path, root)
+        test_add_mask_off_run_inference(csv_path, root)
         test_loop_equivalence(root)
 
     print("\n[test_img_geo] 全部通过")

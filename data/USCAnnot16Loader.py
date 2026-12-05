@@ -82,7 +82,7 @@ class USCAnnot16Dataset(Dataset):
         use_mask: bool = False,
         modalities=None,
         mask_values=None,
-        mask_channels: bool = True,
+        add_mask: bool | None = None,
         geometry_cfg=None,
         frame_cache=None,
     ):
@@ -104,10 +104,9 @@ class USCAnnot16Dataset(Dataset):
             modalities: 要加载的模态集合，元素取自 ``{"image", "audio", "mask"}``；
                 None 表示按旧语义（image + audio，``use_mask`` 为真时再加 mask）。
             mask_values: ``mask`` 在模态里时的 4 个器官灰度值，顺序即 one-hot 通道顺序。
-            mask_channels: mask 是否拼成图像的 4 个通道。``False`` 时仍读 mask（算几何量与
-                可审计性），但图像窗口只有 3 通道；要求 ``model.geometry.mode != "none"``，
-                否则 mask 将成为“读了没人用”的纯开销（该约束在
-                ``data/splits.py::resolve_mask_channels`` 里检查）。
+            add_mask: 是否把 mask 拼成图像后面的像素通道。``False`` 时仍可读 mask（几何量的
+                原料、或只是多余的模态），但图像窗口只有 3 通道。``None`` 表示按模态推：
+                含 ``mask`` 就拼（与旧行为一致）。与模态是两个正交的开关。
             geometry_cfg: ``model.geometry`` 块；非 None 时要求模态含 ``mask``。
             frame_cache: 可选的整句帧缓存目录；非 None 时
                 :meth:`_setup_frame_cache` 在建完 df 之后打开并核对它。
@@ -147,8 +146,10 @@ class USCAnnot16Dataset(Dataset):
         # 整个 df（要派生 mask_path 列），所以真正的初始化放到末尾
         self.use_mask = "mask" in self.modalities
         # mask 像素通道（image 的后 4 通道）与“读 mask 文件”是两件事：后者是几何量的原料。
-        # 缺 mask 时 mask_channels 无意义，归一为 False，免得下游误判成 7 通道。
-        self.use_mask_channels = bool(mask_channels) and self.use_mask
+        # add_mask=None ⇒ 跟模态走（兼容旧调用）；没有 mask 模态时通道开关无意义，归一为 False。
+        self.use_mask_channels = (
+            self.use_mask if add_mask is None else (bool(add_mask) and self.use_mask)
+        )
         self.mask_values = list(mask_values) if mask_values else None
         self._mask_lut = None
         # 几何支线：几何量由 mask 推出，没有 mask 就没有输入，配置冲突必须早失败

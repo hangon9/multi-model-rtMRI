@@ -84,6 +84,7 @@ class USCTIMITDataset(USCAnnot16Dataset):
         use_mask: bool = False,
         modalities=None,
         mask_values=None,
+        add_mask: bool | None = None,
         geometry_cfg=None,
         frame_cache=None,
     ):
@@ -111,8 +112,10 @@ class USCTIMITDataset(USCAnnot16Dataset):
                 不会出现在样本里，不含 ``audio`` 时波形解码与 LRU 缓存完全不会启用。
             mask_values: 4 个器官灰度值，顺序即 one-hot 通道顺序；
                 不含 ``mask`` 时不读。
+            add_mask: 是否把 mask 拼成像素通道；``False`` 时仍可读 mask（几何量的原料），
+                但图像只有 3 通道。与训练时同口径，否则通道数对不上。``None`` 表示跟模态走。
             geometry_cfg: ``model.geometry`` 配置块；透传给基类（几何量由 mask 推出，
-                因此要求 ``use_mask=True``）。不传时样本键集合与旧版一致。
+                因此要求模态含 ``mask``）。不传时样本键集合与旧版一致。
             frame_cache: 可选的整句帧缓存目录（``data.build_frame_cache --out``）。
                 非 None 时取帧与音频都走基类的缓存分支，本类的
                 ``_audit_mask_coverage`` 被基类的 ``check_compat`` 取代。
@@ -137,6 +140,7 @@ class USCTIMITDataset(USCAnnot16Dataset):
             use_mask=use_mask,
             modalities=modalities,
             mask_values=mask_values,
+            add_mask=add_mask,
             geometry_cfg=geometry_cfg,
             frame_cache=frame_cache,
         )
@@ -249,7 +253,7 @@ class USCTIMITDataset(USCAnnot16Dataset):
         Note:
             评估路径没有随机仿射（``train=False`` 使基类的 ``_random_affine`` 为 None），
             因此这里逐帧调用 ``_load_image`` 即可，无需共享仿射参数。
-            ``use_mask=True`` 时改由基类的 ``_load_image_mask_window`` 接管：它需要把
+            ``use_mask_channels=True`` 时改由基类的 ``_load_image_mask_window`` 接管：它需要把
             图像与 mask 放在同一个循环里读才能共用仿射参数，而本类覆盖的这份实现做不到。
             启用帧缓存时整个方法委托给基类：缓存分支按帧号切 memmap，根本不碰文件名，
             本类改写帧号的逻辑因此成了多余的一层。
@@ -257,7 +261,7 @@ class USCTIMITDataset(USCAnnot16Dataset):
         if self._frame_cache is not None:
             return super()._load_image_window(row, center_idx)
 
-        if self.use_mask:
+        if self.use_mask_channels:
             return self._load_image_mask_window(row, center_idx)
 
         if self.window_frames <= 1:

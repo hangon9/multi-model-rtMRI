@@ -285,7 +285,7 @@ def _resolve_legacy_modalities(cfg_data: dict, phase: str) -> frozenset[str]:
 def check_pipeline_modalities(
     config: dict, required: dict[str, set[str]], script: str
 ) -> None:
-    """启动期自检：本流水线每个阶段会访问的模态必须都在配置里。
+    """启动期自检：所需模态必须在配置里；多余模态只告警。
 
     Args:
         config: 完整配置。
@@ -294,6 +294,11 @@ def check_pipeline_modalities(
 
     Raises:
         ValueError: 任一阶段缺少所需模态，或 ``required`` 里的阶段名非法。
+
+    Warns:
+        UserWarning: 某阶段声明了用不到的多余模态（例如 ``add_mask: false`` +
+            ``model.geometry.mode: none`` 时仍然读了 ``mask``）。多余模态**不报错**：
+            它们只是白花 I/O，不影响结果；这种情况下本 run 实际退化成音频/图像基线。
     """
     for phase, need in required.items():
         if phase not in PHASES:
@@ -308,6 +313,75 @@ def check_pipeline_modalities(
                 f"只给了 {sorted(got)}；请补齐，例如 {phase}: "
                 f"[{', '.join(sorted(got | frozenset(need)))}]"
             )
+        extra = got - frozenset(need)
+        if extra:
+            warnings.warn(
+                f"{script} 在 {phase} 阶段读了用不到的模态 {sorted(extra)}"
+                f"（data.{MODALITIES_KEY} 给的是 {sorted(got)}，本 run 只需要 {sorted(need)}）："
+                "不影响结果，但会白花 I/O；如果本意是用它，请检查 data.add_mask / "
+                "model.geometry.mode",
+                UserWarning,
+                stacklevel=3,
+            )
+
+
+#: ``data`` 块里声明“是否把 mask 拼成像素通道”的键（真值 = 加入，假 = 不使用 mask）
+ADD_MASK_KEY = "add_mask"
+
+
+def resolve_add_mask(config: dict) -> bool:
+    """解析 ``data.add_mask``：是否把 mask 拼成图像后面的像素通道。
+
+    Args:
+        config: 完整配置（只读 ``data``）。
+
+    Returns:
+        ``True``：通道数 = ``len(data.mask_values)``（4），模型建 ``mask_conv``。
+        ``False``：不用 mask 做像素输入（只给 3 通道图像），但**不影响模态加载**——
+        ``modalities`` 里有 ``mask`` 时依然读（几何量的原料）。
+        缺省值：``modalities`` 任一阶段含 ``mask`` 则为 ``True``（兼容旧 config）。
+
+    Raises:
+        ValueError: 取值不是布尔值。
+
+    Note:
+        与模态是正交的两件事：``modalities`` 决定**读什么**，``add_mask`` 只决定**拼不拼
+        通道**。所以 ``add_mask: false`` + ``modalities`` 含 ``mask`` 是合法的（典型组合是
+        图像 + 几何量），而 ``add_mask: false`` + ``geometry.mode: none`` 时 mask 确实读了没人
+        用——那属于“多余模态”，只告警不报错（见 :func:`check_pipeline_modalities`）。
+    """
+    raw = ((config or {}).get("data", {})).get(ADD_MASK_KEY, None)
+    if raw is None:
+        # 旧 config / 旧 ckpt 没有这个键：模态里要 mask 就沿用旧行为（拼通道）
+        cfg_data = (config or {}).get("data", {})
+        return any("mask" in resolve_modalities(cfg_data, phase) for phase in PHASES)
+    if not isinstance(raw, bool):
+        raise ValueError(
+            f"data.{ADD_MASK_KEY} 必须是布尔值（YAML 的 true / false），"
+            f"实际得到 {raw!r}（{type(raw).__name__}）"
+        )
+    return raw
+
+
+def resolve_mask_model_channels(config: dict) -> int:
+    """模型输入里 mask 占几个通道（训练与推理共用同一入口）。
+
+    Args:
+        config: 完整配置；读 ``data.add_mask`` 与 ``data.mask_values``。
+
+    Returns:
+        ``data.add_mask: false`` 时为 ``0``（模型只吃 3 通道图像，也不建 ``mask_conv``）；
+        否则为 ``len(data.mask_values)``（4）。
+
+    Note:
+        通道数**完全派生**，config 里不需要（也不读）``model.image_encoder.mask_channels``：
+        写在那里的旧值对通道数没有任何作用，旧 checkpoint 因为旧 config 的 ``add_mask``
+        缺省为 ``True`` 仍能派生回 4，严格加载照旧通过。
+    """
+    if not resolve_add_mask(config):
+        return 0
+    mask_values = (config.get("data") or {}).get("mask_values") or []
+    return int(len(mask_values)) if mask_values else 4
 
 
 def resolve_geometry_cfg(config: dict):
@@ -528,9 +602,8 @@ def create_dataloader(
         # 模态按需加载：未请求的键不会出现在 batch 里
         modalities=mods,
         mask_values=cfg_data.get("mask_values"),
-        # 几何特征（model.geometry.mode != "none"）：多返回一个 "geometry" 键
+        add_mask=resolve_add_mask(config),
         geometry_cfg=resolve_geometry_cfg(config),
-        # 整句帧缓存（阶段 B）：null / 缺省时走原始 PNG + wav 路径
         frame_cache=resolve_frame_cache(cfg_data),
         )
     
@@ -639,6 +712,7 @@ def create_timit_dataloader(dataframe, config: dict) -> DataLoader:
         # 的被试。几何支线（mode != "none"）同样靠 ckpt 内嵌的 model.geometry 启用。
         modalities=resolve_modalities(cfg_data, "eval"),
         mask_values=cfg_data.get("mask_values"),
+        add_mask=resolve_add_mask(config),
         geometry_cfg=resolve_geometry_cfg(config),
         frame_cache=resolve_frame_cache(cfg_data, TIMIT_FRAME_CACHE_KEY),
     )

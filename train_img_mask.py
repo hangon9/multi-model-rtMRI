@@ -42,6 +42,8 @@ from data.splits import (
     check_pipeline_modalities,
     create_dataloader,
     make_train_test_split,
+    resolve_add_mask,
+    resolve_mask_model_channels,
     resolve_modalities,
 )
 from src.eval.f1 import (
@@ -82,7 +84,8 @@ def resolve_mask_model_params(config, classification_task: str) -> dict:
     """在 baseline 的模型实参上补 `mask_channels` 与几何量配置，供日志与构造共用。
 
     Args:
-        config: 完整训练配置；读取 `model.image_encoder.mask_channels` 与 `model.geometry`。
+        config: 完整训练配置；读取 `data.add_mask` / `data.mask_values`（mask 通道数的
+            唯一权威）与 `model.geometry`。
         classification_task: "" 表示四头多任务，否则为单个头名。
 
     Returns:
@@ -91,18 +94,20 @@ def resolve_mask_model_params(config, classification_task: str) -> dict:
         会被模型用 `**_` 吸收，不会被使用。
 
     Raises:
-        ValueError: `model.geometry` 的 `mode` 或结构参数非法时抛出
-            （见 :func:`src.models.img_geo_model.resolve_geometry_config`）。
+        ValueError: `model.geometry` 的 `mode`、`data.add_mask` 类型或结构参数非法时抛出
+            （见 :func:`data.splits.resolve_mask_model_channels` /
+            :func:`src.models.img_geo_model.resolve_geometry_config`）。
 
     Note:
         复用 `train_img_baseline.resolve_model_params` 是为了保证「日志里记录的取值 == 模型真正
         收到的取值」这一约定在各条流水线上同源，避免出现只在 mask 版本里漂移的默认值。
         `geometry` 始终放在返回字典里（即使 `mode == "none"`）：`ImageMaskMultiheadClassifier`
         用 `**_` 吸收它，而日志里能看出「本 run 用哪个几何模式」。
+        `mask_channels` 取自数据层（`data.add_mask` 派生）而不是 `model.image_encoder`：
+        `add_mask: false` 时模型必须只吃 3 通道，两边由同一个函数派生才不会错位。
     """
     params = resolve_model_params(config, classification_task)
-    img_cfg = config.get("model", {}).get("image_encoder", {})
-    params["mask_channels"] = int(img_cfg.get("mask_channels", 4))
+    params["mask_channels"] = resolve_mask_model_channels(config)
     params["geometry"] = resolve_geometry_config(
         (config.get("model") or {}).get("geometry")
     )
@@ -447,22 +452,25 @@ def main():
             "请留空（多任务）或改用 manner/place/voicing。"
         )
 
-    # 本脚本只服务 oracle 实验：三阶段都把真值 mask 当模型输入（几何量也由 mask 推出）
-    check_pipeline_modalities(
-        config,
-        {
-            "train": {"image", "mask"},
-            "val": {"image", "mask"},
-            "eval": {"image", "mask"},
-        },
-        "train_img_mask.py",
-    )
-
     model_params = resolve_mask_model_params(config, classification_task)
     geometry_cfg = model_params["geometry"]
     geometry_mode = geometry_cfg["mode"]
     # 几何量由 mask 推出，且模型每步都要多传一个 ``geometry`` 键：用同一个开关控制循环与模型
     use_geometry = geometry_mode != "none"
+    add_mask = resolve_add_mask(config)
+
+    # 本流水线需要的模态：图像必读；mask 只在“拼通道”或“算几何量”时必读。
+    # 缺必需模态 → 报错；多余模态（例如 add_mask=false 且 mode=none 时仍读 mask）→ 只告警，
+    # 此时本 run 实际上退化成 img baseline。
+    need_mask = add_mask or use_geometry
+    check_pipeline_modalities(
+        config,
+        {
+            phase: {"image"} | ({"mask"} if need_mask else set())
+            for phase in ("train", "val", "eval")
+        },
+        "train_img_mask.py",
+    )
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     # ---- logger ----
@@ -489,10 +497,16 @@ def main():
         )
     )
     logger.info(
-        f"Mask 输入：mask_values={data_cfg.get('mask_values')}（顺序即 one-hot 通道顺序）、"
-        f"mask_channels={model_params['mask_channels']}、"
+        f"add_mask={add_mask}（{'把 mask 拼成 ' + str(model_params['mask_channels']) + ' 通道' if add_mask else '不把 mask 拼成通道'}）"
+        f" | 实际输入通道数={3 + model_params['mask_channels']}、"
+        f"mask_values={data_cfg.get('mask_values')}（顺序即 one-hot 通道顺序）、"
         f"lr_image_mask={train_cfg.get('lr_image_mask', train_cfg.get('lr_classifier'))}"
     )
+    if not add_mask and not use_geometry:
+        logger.warning(
+            "add_mask=false 且 model.geometry.mode=none：mask 读了没人用，"
+            "本 run 退化为 img baseline（建议把 mask 从 modalities 里去掉）"
+        )
     if use_geometry:
         logger.info(
             f"几何量：mode={geometry_mode}、feature_dim={geometry_cfg['feature_dim']}"
@@ -682,17 +696,22 @@ def main():
                 )
 
                 # 把「新模块是否真的在学」记进日志：范数增长是可观察的最小证据。
-                # G0 没有 image_encoder / mask_conv，这条日志必须按 mode 分支，否则第一次
-                # 验证就拿不到属性而崩掉
+                # 这一段必须按 mode / 通道开关分支，否则第一次验证就因属性不存在而崩：
+                #   only        → 没有 image_encoder / mask_conv
+                #   fuse + mask_channels=0 → 有 mask_conv 但它是 None
                 if geometry_mode == "only":
                     log_msg += f" | geo_conv1 |W|={_geometry_norm(model):.4f}"
                 else:
-                    mask_norm = float(model.image_encoder.mask_conv.weight.norm().item())
-                    log_msg += f" | mask_conv |W|={mask_norm:.4f}"
+                    if model.image_encoder.mask_conv is not None:
+                        mask_norm = float(model.image_encoder.mask_conv.weight.norm().item())
+                        log_msg += f" | mask_conv |W|={mask_norm:.4f}"
                     if geometry_mode == "fuse":
                         # E2 的关键量：零初始化的残差投影到底有没有长起来
                         fusion_norm = float(model.geo_fusion.weight.norm().item())
-                        log_msg += f" | geo_fusion |W|={fusion_norm:.4f} | geo_conv1 |W|={_geometry_norm(model):.4f}"
+                        log_msg += (
+                            f" | geo_fusion |W|={fusion_norm:.4f}"
+                            f" | geo_conv1 |W|={_geometry_norm(model):.4f}"
+                        )
 
                 logger.info(log_msg)
 

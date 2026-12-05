@@ -41,6 +41,8 @@ TEST_SCRIPTS = (
     "test_eval_timit_smoke.py",
     # 模态按需加载（data.modalities）：解析 / 帧集合 / 按需 I/O / 评估端模态表（假数据，CPU）
     "test_modalities.py",
+    # random_time_shift：音频窗口与图像窗口的平移方向必须一致（含 T=1 的已知限制）
+    "test_shift_alignment.py",
     # img_mask_oracle 的模型 / 评估接入（假数据，CPU）
     "test_img_mask.py",
     # img_geo（纯几何量）：几何量本身 + 模型 / 循环 / 推理接入（假数据，CPU）

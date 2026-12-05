@@ -33,6 +33,7 @@ Two multimodal designs coexist:
   - E1 对照: `python train_img_mask.py --config configs/img_mask_oracle_ResNet50.yaml`
   - G0 只用几何量（`mode: "only"`）: `python train_img_mask.py --config configs/img_geo_only_ResNet50.yaml`
   - E2 图像+mask+几何支线（`mode: "fuse"`）: `python train_img_mask.py --config configs/img_mask_geo_fuse_ResNet50.yaml`
+  - E2' 图像+几何量（mask 只用来算几何量，`data.add_mask: false`）: `python train_img_mask.py --config configs/img_geo_fuse_image_ResNet50.yaml`
   - 三者都要求三阶段的 `data.modalities` 都含 `mask`（`train/val/eval: [image, mask]`）；`mode != "none"` 还要求 `model.geometry` 块存在
 - Evaluate: `python -m src.eval.evaluate --checkpoint checkpoints/best_model.pt --log-dir logs/<experiment>_<YYYYMMDD_HHMMSS>`
   - `--no-frame-cache`：忽略 ckpt 里的整句帧缓存路径（路径来自训练机器，换机器 / 缓存已删时用）。
@@ -83,6 +84,11 @@ Shared across all pipelines:
 - `data.window_frames`: `1` = single-frame; `5` = multi-frame (image + audio share the window; must be odd).
 - `data.phonemic_table` must point to `data/Phonemic_Table.xlsx`.
 - 模态按需加载：`data.modalities.{train,val,eval}` 各自声明要读的模态（`image` / `audio` / `mask`），未声明的模态**不出现在 batch 里**（误访问即 `KeyError`），数据层也不为它付 I/O。解析入口 `data/splits.py::resolve_modalities(cfg_data, phase)`：`val` / `eval` 缺省继承 `train`；`mask` 必须与 `image` 同时请求（mask 是 image 的后 4 通道）；任一阶段含 `mask` 则 `mask_values` 必填（4 个器官灰度值，顺序即 one-hot 通道顺序）；`model.geometry.mode != "none"` 要求三阶段都含 `mask`。各流水线矩阵：img baseline `[image]`、wav baseline `[audio]`、contrast train/val `[image,audio]` + eval `[image]`、fusion 三阶段 `[image,audio]`、distill train `[image,audio]` + val/eval `[image]`、img_organ train/val `[image,mask]` + eval `[image]`、img_mask oracle / E1 / G0 / E2 三阶段 `[image,mask]`。`create_dataloader(..., train=, phase=, modalities=)` 的 `phase` 决定读哪一块（`train=False` 缺省仍是 `eval`，训练脚本的验证 loader 必须显式传 `phase="val"`）；训练脚本启动时用 `check_pipeline_modalities` 自检，评估入口用 `src/eval/inference.py::_require_eval_modalities`（模型族 → 必需模态表，多余模态只告警）。边界帧裁剪只看 `window_frames`、与模态无关，否则 audio-only 与 image-only 的帧集合不同、指标不可对照。旧的 `data.train_mask` / `data.eval_mask` / `data.use_mask` 已废弃，只在读历史 config / ckpt 时按旧语义还原（`FutureWarning`）。
+- mask 是否作为**像素通道**进网络：`data.add_mask: true|false`（缺省：`modalities` 任一阶段含 `mask` 则为 `true`，见 `data/splits.py::resolve_add_mask`）。它**只管拼不拼通道，不管读什么模态**（后者由 `data.modalities` 决定）：
+  - `true`：通道数 = `len(data.mask_values)`（4），模型建 `mask_conv`；
+  - `false`：图像只给 3 通道，模型不建 `mask_conv`（参数名与 img baseline 逐字相同）；`modalities` 里的 `mask` 仍会读——它是几何量的原料。
+
+  模型通道数由 `resolve_mask_model_channels(config)` **派生**（`true` ⇒ `len(mask_values)`，`false` ⇒ 0），config 里**不再需要**（也不读）`model.image_encoder.mask_channels`。典型组合：`modalities` 三阶段 `[image, mask]` + `add_mask: false` + `mode: "fuse"` ⇒ **图像 + 几何量**（`configs/img_geo_fuse_image_ResNet50.yaml`）；`add_mask: false` + `mode: "none"` ⇒ mask 读了没人用，**只告警**并退化为 img baseline（`check_pipeline_modalities` 的多余模态告警）。模态契约：**缺必需模态 → 报错；多余模态 → 告警**（训练端 `check_pipeline_modalities`、评估端 `_require_eval_modalities` 同口径，`image_mask` 族的 mask 需求按 `add_mask or mode != "none"` 动态算）。
 - 整句帧缓存（阶段 B，可选）：`data.frame_cache`（训练 / 评估）与 `data.timit_frame_cache`（只 `--eval-sets timit`）指向 `python -m data.build_frame_cache --out` 的产物，为 `null` / 缺省即走 PNG 路径。缓存内置 PNG 解码 + Resize / mask 缩放 / wav 解码，Dataset 输出与 PNG 路径**逐位相同**（含训练期增强：缓存分支不增减、不重排 RNG 调用）。配置了但目录不存在 / 缺 `meta.json` → 直接 `ValueError`，不静默回退；**改 `model.image_encoder.img_size` 或 `data.audio_sample_rate` 必须重建**（`FrameCache.check_compat` 启动期拦下）。`mask` 存原始灰度，改 `data.mask_values` 无需重建；但 `--geometry` 构建的几何量间定了 `mask_values` 与 `geometry_topk`（两者都会改变 22 维数值），不一致时 `check_compat` 直接报错。
 - Image model: `model.image_encoder.model_name` ∈ {vit, ViT-Base, ResNet50}; `model.temporal.temporal_type` ∈ {none, conformer}.
 - Audio model: `model.backbone.model_name` (HF id); `model.encoder.encoder_type` ∈ {attention, conformer}.
@@ -110,6 +116,7 @@ Shared across all pipelines:
 - Fusion modules carry a class attribute `requires_sequence_input`: `FusionModule` (concat/gated) = `False` (pooled input); `CrossAttentionFusion`/`MBTFusion` = `True` (sequence input) — controls whether `AudioVisionFusionModel.forward` feeds pooled or seq-level features.
 - ViT input: grayscale image duplicated to 3 channels.
 - Audio window is centered on the frame timestamp (~66.67 ms at 15 fps / 16 kHz), not from 0.
+- `train.data_augment.random_time_shift > 0` 时音频靠 `torch.roll` 跟随图像窗口平移：`roll(x, +s)` 是“内容延迟 s 个采样”，所以代码里传的是 `-s`（`USCAnnot16Loader._sample_shift` 返回的是窗口中心位移）。两个已知限制：`window_frames == 1` 时位移恰等于单帧采样数，roll 退化成整窗循环（音频实际不平移）；`window_frames > 1` 时滚出窗口的样本会从另一端绕回（窗口内 `|位移|/窗口长度` 的部分来自旧窗口边缘）。现行配置全为 `0`，未启用该增强。见 `_tmp_verify/test_shift_alignment.py`。
 - All-ignored validation batch → NaN: the loss factory uses `reduction="sum"` + manual normalization to avoid it.
 - Scheduler: OneCycleLR (`pct_start=0.3`, cosine anneal); validation every 5 epochs + last epoch; AdamW with separate decay/no-decay param groups per module.
 - Keep fold-comparison eval (`--eval-folds`) separate from the single `best_model.pt` eval path.
