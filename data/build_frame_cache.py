@@ -21,14 +21,16 @@ mask 查表、仿射、音频切窗仍由数据集按原顺序做。
 用法::
 
     # USC-annot-16（帧级 DataFrame 由训练脚本首次运行时生成）
-    python -m data.build_frame_cache --dataset annot16 \\
-        --csv data/USC-annot-16/DataFrame-annot-16.csv \\
-        --out data/USC-annot-16/frame_cache_s128 --image-size 128 \\
-        --modalities image mask audio --workers 8
+    python -m data.build_frame_cache --dataset annot16 \
+    --csv /home/woody/iwi5/iwi5377h/rtmri/data/USC-annot-16/DataFrame-annot-16.csv \
+    --out /home/woody/iwi5/iwi5377h/rtmri/data/preprocessed/USC-annot-16/frame_cache_s128 --image-size 128 \
+    --modalities image mask audio \
+    --geometry --mask-values 1 2 3 4 --workers 8 --verify 200
+
 
     # USC-TIMIT（跨域评估专用，可只构建部分被试）
-    python -m data.build_frame_cache --dataset timit --root data/USC-TIMIT \\
-        --out data/USC-TIMIT/frame_cache_s128 --modalities image mask audio --subjects f1
+    python -m data.build_frame_cache --dataset timit --root /home/woody/iwi5/iwi5377h/rtmri/data/USC-TIMIT \\
+        --out /home/woody/iwi5/iwi5377h/rtmri/data/preprocessed/USC-TIMIT/frame_cache_s128 --modalities image mask audio --subjects f1
 
 先估体积再构建：加 ``--dry-run``。构建完抽检：加 ``--verify 200``。
 """
