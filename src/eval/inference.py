@@ -388,7 +388,9 @@ def _image_model_kwargs(
         `multiscale.resolve_ms_config` 解析，与 `train_img_baseline.resolve_model_params`
         共用同一入口：开启时 `ms_layers` 是解析后的实际层号（`None` → 该系列默认值），
         因此重建出的模型与训练时同构，严格加载不会缺 `multiscale.*`。
-        `ImageMaskMultiheadClassifier` 用 `**_` 吸收这三个键，mask 流水线不受影响。
+        `ImageMultiheadClassifier` / `ImageMaskMultiheadClassifier` /
+        `ImageOrganMultiheadClassifier` 都显式接收这三个键（只支持 ResNet 系列）；
+        `GeometryOnlyClassifier` 对多尺度开关直接报错（它没有图像编码器）。
     """
     model_cfg = config.get("model", {})
     img_cfg = model_cfg.get("image_encoder", {})

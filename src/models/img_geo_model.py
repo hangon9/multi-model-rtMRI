@@ -368,12 +368,15 @@ class GeometryOnlyClassifier(nn.Module):
         dropout: 分类头 dropout（几何编码器自己的 dropout 取自 ``geometry`` 块）。
         classification_task: ``""`` 为四头多任务，否则为单任务名。
         geometry: ``model.geometry`` 配置块；必须给出且 ``mode == "only"``。
-        **_: 吸收配置里可能残留的其它键（``img_size`` / ``mask_channels`` / 多尺度键等），
-            它们对本模型无效；这样调用方不必额外清洗参数字典。
+        multi_scale: 只能是 ``False``。本模型没有任何图像编码器，多尺度旁路无处可挂；
+            传 ``True`` 直接报错，避免配置写错却静默降级成纯几何模型。
+        **_: 吸收配置里可能残留的其它键（``img_size`` / ``mask_channels`` / ``ms_layers`` /
+            ``ms_fusion_dim`` 等），它们对本模型无效；这样调用方不必额外清洗参数字典。
 
     Raises:
         ValueError: ``geometry`` 缺失、或 ``mode`` 不是 ``"only"`` 时抛出——本模型没有任何
             图像输入，关掉几何量等于空输入；而 ``"fuse"`` 应该用 ``ImageMaskMultiheadClassifier``。
+            ``multi_scale`` 为真时同样抛出（本模型没有图像编码器）。
 
     Note:
         ``forward`` 保留 ``image`` 形参但完全不用它：训练/评估循环与其它流水线共用同一套调用
@@ -388,9 +391,17 @@ class GeometryOnlyClassifier(nn.Module):
         dropout: float = 0.1,
         classification_task: str = "",
         geometry=None,
+        multi_scale: bool = False,
         **__,
     ):
         super().__init__()
+        # 多尺度旁路需要图像编码器的中间层特征图，本模型一行图像代码都没有，
+        # 静默忽略会让「开关写了但没生效」的实验不可区分
+        if multi_scale:
+            raise ValueError(
+                "GeometryOnlyClassifier 不支持多尺度：本模型没有图像编码器，"
+                "请把 model.image_encoder.multi_scale.enabled 设为 false"
+            )
         geo_cfg = resolve_geometry_config(geometry)
         if geo_cfg["mode"] != "only":
             raise ValueError(

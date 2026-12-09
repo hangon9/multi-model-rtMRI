@@ -115,13 +115,13 @@ def resolve_mask_model_params(config, classification_task: str) -> dict:
 
 
 def build_optimizer(model, config, logger=None):
-    """按参数前缀分组构建 AdamW，比 baseline 多 `image_mask` 与 `geometry` 两组。
+    """按参数前缀分组构建 AdamW；相对 baseline 多 `image_mask` 与 `geometry` 两组。
 
     Args:
         model: 待优化的 `ImageMaskMultiheadClassifier`（E1/E2）或
             `GeometryOnlyClassifier`（G0）。
-        config: 完整配置；读 `train.lr_image_mask` / `lr_geometry` / `lr_image_encoder` /
-            `lr_image_temporal` / `lr_classifier` / `weight_decay`。
+        config: 完整配置；读 `train.lr_image_mask` / `lr_geometry` / `lr_image_multiscale` /
+            `lr_image_encoder` / `lr_image_temporal` / `lr_classifier` / `weight_decay`。
         logger: 可选日志器，用于输出每组参数数量与超参。
 
     Returns:
@@ -138,6 +138,11 @@ def build_optimizer(model, config, logger=None):
         几何组（`geometry.*` = 几何编码器，`geo_fusion.*` = E2 的零初始化残差投影）同样单独成
         组，学习率 `train.lr_geometry`（缺省等于 `lr_classifier`）。G0 没有图像编码器与
         `mask_conv`，那几个组自然为空，不会出现在优化器里。
+
+        多尺度组（顶层 `multiscale.*`，与 `norm` 同级）的组名与学习率键跟 baseline 一致
+        （`image_multiscale` / `train.lr_image_multiscale`，缺省等于 `lr_classifier`）：
+        `MultiScaleFusion.proj` 也是零初始化。它的名字不以 `image_encoder.` 开头，所
+        以必须显式判断，否则会落进 `else` 分支、跟编码器的小学习率一起慢慢长起来。
     """
     train_cfg = config.get("train", {})
     encoder_lr = float(train_cfg.get("lr_image_encoder", 1e-4))
@@ -147,11 +152,20 @@ def build_optimizer(model, config, logger=None):
     mask_lr = float(train_cfg.get("lr_image_mask", classifier_lr))
     # 几何模块同样是从头学的（geo_fusion 还是零初始化），默认取分类头量级
     geometry_lr = float(train_cfg.get("lr_geometry", classifier_lr))
+    # 多尺度融合模块也是从头学 + 零初始化投影，默认同分类头量级
+    multiscale_lr = float(train_cfg.get("lr_image_multiscale", classifier_lr))
     weight_decay = float(train_cfg.get("weight_decay", 0.0))
 
     buckets = {
         f"{group}_{decay}": []
-        for group in ("image_mask", "geometry", "image_encoder", "image_temporal", "classifier")
+        for group in (
+            "image_mask",
+            "geometry",
+            "image_multiscale",
+            "image_encoder",
+            "image_temporal",
+            "classifier",
+        )
         for decay in ("decay", "no_decay")
     }
 
@@ -164,6 +178,8 @@ def build_optimizer(model, config, logger=None):
             group = "image_mask"
         elif name.startswith(("geometry.", "geo_fusion.")):
             group = "geometry"
+        elif name.startswith("multiscale."):
+            group = "image_multiscale"
         elif name.startswith("image_encoder."):
             group = "image_encoder"
         elif name.startswith("temporal."):
@@ -181,6 +197,8 @@ def build_optimizer(model, config, logger=None):
         ("image_mask_no_decay", mask_lr, 0.0),
         ("geometry_decay", geometry_lr, weight_decay),
         ("geometry_no_decay", geometry_lr, 0.0),
+        ("image_multiscale_decay", multiscale_lr, weight_decay),
+        ("image_multiscale_no_decay", multiscale_lr, 0.0),
         ("image_encoder_decay", encoder_lr, weight_decay),
         ("image_encoder_no_decay", encoder_lr, 0.0),
         ("image_temporal_decay", temporal_lr, weight_decay),
@@ -581,6 +599,18 @@ def main():
             model = GeometryOnlyClassifier(**model_params).to(device)
         else:
             model = ImageMaskMultiheadClassifier(**model_params).to(device)
+
+        # 多尺度旁路：日志写的是模型解析后的实际层号（None 已在构造期解成默认值）。
+        # G0（GeometryOnlyClassifier）没有 multiscale 属性，开启时已在构造期报错
+        if getattr(model, "multiscale", None) is None:
+            logger.info("Multi-scale fusion: 关闭（参数键名与旧 checkpoint 保持一致）")
+        else:
+            logger.info(
+                f"Multi-scale fusion: 开启，层={list(model.ms_layers)} "
+                f"fusion_dim={model.multiscale.fusion_dim} "
+                f"（optimizer 组 image_multiscale 的学习率取自 train.lr_image_multiscale，"
+                f"缺省等于 lr_classifier）"
+            )
 
         # ---- loss & optimizer & scheduler ----
         class_weights = get_class_weights(train_df, config)

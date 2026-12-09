@@ -10,6 +10,7 @@ from src.models.conformer_encoder import ConformerEncoder
 from src.models.fusion_blocks import CrossAttentionFusion, MBTFusion
 from src.models.img_encoder import build_image_encoder
 from src.models.img_only_model import ImageTemporalEncoder
+from src.models.multiscale import MultiScaleFusion, resolve_ms_config, resolve_ms_layers
 
 
 @contextlib.contextmanager
@@ -63,6 +64,8 @@ _DEFAULT_MODEL_CFG = {
         "num_layers": 12,
         "num_heads": 12,
         "dropout": 0.1,
+        # 多尺度旁路（只支持 ResNet 系列；layers=None 表示该系列默认层）
+        "multi_scale": {"enabled": False, "layers": None, "fusion_dim": 256},
     },
     "image_temporal": {
         "temporal_type": "none",   # none | conformer
@@ -138,7 +141,23 @@ def resolve_fusion_model_cfg(model_cfg: dict | None) -> dict:
 
 
 class ImageBranch(nn.Module):
-    """图像分支：按帧编码后做时序聚合，输出图像 pooled 表征。"""
+    """图像分支：按帧编码后做时序聚合，输出图像 pooled 表征。
+
+    层序与 img baseline（``ImageMultiheadClassifier``）一致：encoder → （可选多尺度残差）
+    → LayerNorm → temporal。开启 `model.image_encoder.multi_scale` 时，若干中间层特征图
+    经 :class:`src.models.multiscale.MultiScaleFusion` 融合后**残差相加**到池化特征上，
+    输出维度不变，因此融合头 / 分类头的维度都不用动。
+
+    Args:
+        image_encoder_cfg: ``model.image_encoder`` 子树，多尺度三键取自其 ``multi_scale`` 节
+            （经 :func:`resolve_ms_config` 解析，与 img baseline / 推理侧同一入口）。
+        temporal_cfg: ``model.image_temporal`` 子树。
+
+    Raises:
+        NotImplementedError: ``multi_scale.enabled`` 为真但 ``model_name`` 不是 ResNet 系列
+            （ViT 的多尺度未实现，不静默降级成 baseline）。
+        ValueError: ``multi_scale.layers`` 空 / 越界 / 重复时由 :func:`resolve_ms_layers` 抛出。
+    """
 
     def __init__(
         self,
@@ -146,8 +165,9 @@ class ImageBranch(nn.Module):
         temporal_cfg: dict,
     ):
         super().__init__()
+        model_name = image_encoder_cfg.get("model_name", "vit")
         self.image_encoder = build_image_encoder(
-            model_name=image_encoder_cfg.get("model_name", "vit"),
+            model_name=model_name,
             pretrained=image_encoder_cfg.get("pretrained", True),
             freeze_layers=int(image_encoder_cfg.get("freeze_layers", 0)),
             img_size=image_encoder_cfg.get("img_size", 128),
@@ -160,6 +180,22 @@ class ImageBranch(nn.Module):
         )
 
         self.output_dim = self.image_encoder.output_dim
+
+        # 多尺度旁路：位置与 img baseline 一致（在 norm 之前）。关闭时 multiscale 为 None，
+        # 参数键名 image_branch.* 与改动前完全一致
+        ms = resolve_ms_config(image_encoder_cfg.get("multi_scale"), model_name)
+        self.multi_scale = ms["multi_scale"]
+        self.ms_layers = None
+        self.multiscale = None
+        if self.multi_scale:
+            self.ms_layers = resolve_ms_layers(model_name, ms["ms_layers"])
+            stage_channels = self.image_encoder.ms_stage_channels
+            self.multiscale = MultiScaleFusion(
+                in_channels=[stage_channels[layer] for layer in self.ms_layers],
+                out_dim=self.output_dim,
+                fusion_dim=ms["ms_fusion_dim"],
+            )
+
         self.norm = nn.LayerNorm(self.output_dim)
         self.temporal = ImageTemporalEncoder(
             d_model=self.output_dim,
@@ -175,7 +211,16 @@ class ImageBranch(nn.Module):
         if image.dim() == 4:
             image = image.unsqueeze(1)  # [B, C, H, W] -> [B, 1, C, H, W]
         b, t, c, h, w = image.shape
-        feats = self.image_encoder(image.reshape(b * t, c, h, w))  # 逐帧编码 -> [B*T, D]
+        flat = image.reshape(b * t, c, h, w)
+
+        # 逐帧编码：关闭多尺度时只取池化特征（与改动前逐元素相同）；开启时额外走编码器的
+        # forward_multiscale 收集中间层，融合后残差相加（proj 零初始化，第 0 步不改输出）
+        if self.multiscale is None:
+            feats = self.image_encoder(flat)  # [B*T, D]
+        else:
+            pooled, ms_feats = self.image_encoder.forward_multiscale(flat, self.ms_layers)
+            feats = pooled + self.multiscale(ms_feats)
+
         feats = self.norm(feats).reshape(b, t, -1)  # 恢复时序维度 -> [B, T, D]
         return feats
 

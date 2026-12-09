@@ -246,12 +246,16 @@ def build_optimizer(model, config, logger=None):
     lr_audio_encoder = float(train_cfg.get("lr_audio_encoder", 1e-4))
     lr_fusion = float(train_cfg.get("lr_fusion", 3e-4))
     lr_classifier = float(train_cfg.get("lr_classifier", 5e-4))
+    # 多尺度融合模块（image_branch.multiscale.*）是从头学的、且投影层零初始化，
+    # 必须从「分类头量级」的学习率开始学；配置里没写时与 lr_classifier 对齐
+    lr_image_multiscale = float(train_cfg.get("lr_image_multiscale", lr_classifier))
     weight_decay = float(train_cfg.get("weight_decay", 0.0))
 
     buckets = {
         f"{group}_{decay}": []
         for group in (
             "image_encoder",
+            "image_multiscale",
             "image_temporal",
             "audio_backbone",
             "audio_encoder",
@@ -265,8 +269,12 @@ def build_optimizer(model, config, logger=None):
         if not param.requires_grad:
             continue
 
+        # 前缀顺序敏感：image_encoder / multiscale 必须先于通用的 image_branch 判断，
+        # 否则会被归入时序组
         if name.startswith("image_branch.image_encoder."):
             group = "image_encoder"
+        elif name.startswith("image_branch.multiscale."):
+            group = "image_multiscale"
         elif name.startswith("image_branch."):
             group = "image_temporal"
         elif name.startswith("audio_branch.backbone."):
@@ -286,6 +294,8 @@ def build_optimizer(model, config, logger=None):
     group_specs = [
         ("image_encoder_decay", lr_image_encoder, weight_decay),
         ("image_encoder_no_decay", lr_image_encoder, 0.0),
+        ("image_multiscale_decay", lr_image_multiscale, weight_decay),
+        ("image_multiscale_no_decay", lr_image_multiscale, 0.0),
         ("image_temporal_decay", lr_image_temporal, weight_decay),
         ("image_temporal_no_decay", lr_image_temporal, 0.0),
         ("audio_backbone_decay", lr_audio_backbone, weight_decay),
@@ -411,6 +421,7 @@ _OGM_LR_GROUP_MODALITY = (
     ("audio_backbone_", "audio"),
     ("audio_encoder_", "audio"),
     ("image_encoder_", "image"),
+    ("image_multiscale_", "image"),
     ("image_temporal_", "image"),
 )
 
@@ -1237,6 +1248,17 @@ def main():
         )
 
         model = AudioVisionFusionModel(**model_params).to(device)
+
+        # 多尺度旁路：日志写的是模型解析后的实际层号（None 已在构造期解成该系列默认值）
+        if model.image_branch.multiscale is None:
+            logger.info("Multi-scale fusion: 关闭（image_branch.* 键名与旧 checkpoint 保持一致）")
+        else:
+            logger.info(
+                f"Multi-scale fusion: 开启，层={list(model.image_branch.ms_layers)} "
+                f"fusion_dim={model.image_branch.multiscale.fusion_dim} "
+                f"（optimizer 组 image_multiscale 的学习率取自 train.lr_image_multiscale，"
+                f"缺省等于 lr_classifier）"
+            )
 
         class_weights = get_class_weights(train_df, config)
         bce_pos_weight = get_bce_pos_weight(train_df, config)

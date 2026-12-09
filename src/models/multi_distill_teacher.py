@@ -346,7 +346,8 @@ class MultiDistillTeacher(nn.Module):
         feature_dim: 教师 ``fused_embedding`` 维度，特征蒸馏的投影目标维度。
         fold: ckpt 记录的折号（可能为 None）。
         meta: 教师身份与结构快照：checkpoint 路径、解析来源、折号、epoch、
-            best_val_loss、融合类型、特征维度、各分支结构名、冻结模式等。
+            best_val_loss、融合类型、特征维度、各分支结构名（含图像多尺度开关
+            ``image_multi_scale``）、冻结模式等。
             会被写进学生 checkpoint 的 ``teacher_info`` 字段，便于回溯本折用了哪个教师。
         logger: 构造时传入的日志器；:meth:`_log_teacher_meta` 用它输出教师信息。
 
@@ -420,6 +421,13 @@ class MultiDistillTeacher(nn.Module):
             "feature_dim": self.feature_dim,
             "image_model_name": resolved_cfg["image_encoder"]["model_name"],
             "image_temporal_type": resolved_cfg["image_temporal"]["temporal_type"],
+            # 多尺度旁路：教师由 ckpt 的 model 配置重建，开关与层号在此留痕后才能回溯
+            # 「同一条蒸馏实验里的教师到底是不是多尺度版」（键缺失按默认关闭）
+            "image_multi_scale": bool(
+                (resolved_cfg["image_encoder"].get("multi_scale") or {}).get(
+                    "enabled", False
+                )
+            ),
             "audio_model_name": resolved_cfg["audio_backbone"]["model_name"],
             "audio_encoder_type": resolved_cfg["audio_encoder"]["encoder_type"],
             "freeze": "all",
@@ -466,6 +474,7 @@ class MultiDistillTeacher(nn.Module):
             "[distill] 教师结构: "
             f"image_model_name={meta['image_model_name']} "
             f"image_temporal_type={meta['image_temporal_type']} "
+            f"image_multi_scale={meta['image_multi_scale']} "
             f"audio_model_name={meta['audio_model_name']} "
             f"audio_encoder_type={meta['audio_encoder_type']} "
             f"fusion_type={meta['fusion_type']} feature_dim={meta['feature_dim']} "

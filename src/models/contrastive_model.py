@@ -45,6 +45,7 @@ from src.models.classifier import ClassificationHead
 from src.models.conformer_encoder import ConformerEncoder
 from src.models.img_encoder import build_image_encoder
 from src.models.img_only_model import ImageTemporalEncoder
+from src.models.multiscale import MultiScaleFusion, resolve_ms_config, resolve_ms_layers
 from src.models.projection import ProjectionHead
 
 # 默认配置表：与各分支内部的 .get 默认值一一对应。集中到一处是为了让训练脚本能把
@@ -62,6 +63,8 @@ _DEFAULT_MODEL_CFG = {
         "num_layers": 12,
         "num_heads": 12,
         "dropout": 0.1,
+        # 多尺度旁路（只支持 ResNet 系列；layers=None 表示该系列默认层）
+        "multi_scale": {"enabled": False, "layers": None, "fusion_dim": 256},
     },
     "image_temporal": {
         "temporal_type": "none",   # none | conformer
@@ -178,21 +181,31 @@ class ContrastImageBackbone(nn.Module):
     Args:
         image_encoder_cfg: ``model.image_encoder`` 子树，读取 model_name / pretrained /
             freeze_layers / img_size / patch_size / hidden_size / mlp_dim / num_layers /
-            num_heads / dropout。
+            num_heads / dropout，以及多尺度节的三个键（经 :func:`resolve_ms_config` 解析，
+            与 img baseline / 推理侧同一入口）。
         temporal_cfg: ``model.image_temporal`` 子树，读取 temporal_type / conformer_layers /
             conformer_heads / conv_kernel_size / dropout。
 
     Attributes:
         image_encoder: 空间编码器（vit / ViT-Base / ResNet50）。
         output_dim: 空间编码器输出维度；同时是分类头与视觉投影头的输入维度。
+        multiscale: 多尺度融合模块；关闭时为 ``None``，不创建任何参数（参数键名与旧
+            checkpoint 完全一致）。开启后位置与 img baseline 一致：encoder 之后、``norm``
+            之前残差相加，输出维度不变。
+        ms_layers: 解析后的实际层号 tuple；关闭时为 ``None``。
         norm: 时序编码前的 LayerNorm，与图像基线同一位置。
         temporal: 时序聚合模块（none 时为恒等 + 中心帧读出）。
+
+    Raises:
+        NotImplementedError: ``multi_scale.enabled`` 为真但 ``model_name`` 不是 ResNet 系列。
+        ValueError: ``multi_scale.layers`` 空 / 越界 / 重复时由 :func:`resolve_ms_layers` 抛出。
     """
 
     def __init__(self, image_encoder_cfg: dict, temporal_cfg: dict):
         super().__init__()
+        model_name = image_encoder_cfg.get("model_name", "vit")
         self.image_encoder = build_image_encoder(
-            model_name=image_encoder_cfg.get("model_name", "vit"),
+            model_name=model_name,
             pretrained=image_encoder_cfg.get("pretrained", True),
             freeze_layers=int(image_encoder_cfg.get("freeze_layers", 0)),
             img_size=image_encoder_cfg.get("img_size", 128),
@@ -205,6 +218,23 @@ class ContrastImageBackbone(nn.Module):
         )
 
         self.output_dim = self.image_encoder.output_dim
+
+        # 多尺度旁路：位置与 img baseline 一致（在 norm 之前）。关闭时 multiscale 为 None，
+        # 参数键名 image_branch.* 与改动前完全一致，enabled: false 的退化路径仍能逐字载入
+        # 图像基线的 checkpoint（去前缀后正好对上 multiscale.*，前提是 layers / fusion_dim 相同）
+        ms = resolve_ms_config(image_encoder_cfg.get("multi_scale"), model_name)
+        self.multi_scale = ms["multi_scale"]
+        self.ms_layers = None
+        self.multiscale = None
+        if self.multi_scale:
+            self.ms_layers = resolve_ms_layers(model_name, ms["ms_layers"])
+            stage_channels = self.image_encoder.ms_stage_channels
+            self.multiscale = MultiScaleFusion(
+                in_channels=[stage_channels[layer] for layer in self.ms_layers],
+                out_dim=self.output_dim,
+                fusion_dim=ms["ms_fusion_dim"],
+            )
+
         self.norm = nn.LayerNorm(self.output_dim)
         self.temporal = ImageTemporalEncoder(
             d_model=self.output_dim,
@@ -229,7 +259,16 @@ class ContrastImageBackbone(nn.Module):
             image = image.unsqueeze(1)
         b, t, c, h, w = image.shape
         # 逐帧编码：把 batch 与时间维合并成一次前向，避免 T 次 kernel launch
-        feats = self.image_encoder(image.reshape(b * t, c, h, w))
+        flat = image.reshape(b * t, c, h, w)
+
+        # 关闭多尺度时只取池化特征（与改动前逐元素相同）；开启时额外走编码器的
+        # forward_multiscale 收集中间层，融合后残差相加（proj 零初始化，第 0 步不改输出）
+        if self.multiscale is None:
+            feats = self.image_encoder(flat)
+        else:
+            pooled, ms_feats = self.image_encoder.forward_multiscale(flat, self.ms_layers)
+            feats = pooled + self.multiscale(ms_feats)
+
         return self.norm(feats).reshape(b, t, -1)
 
     def forward(self, image: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

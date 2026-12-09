@@ -23,6 +23,11 @@
     与 `apply_geo_mode` —— 几何编码器只允许定义一次，否则 only / fuse 两条实验的编码器
     会因构造处不同而不可比。
 
+    多尺度旁路（`model.image_encoder.multi_scale`）与 img baseline 同构：`multiscale.*` 与
+    `norm` 同级、在 `norm` 之前把融合特征残差加到池化特征上。但 mask 编码器的多尺度前向
+    必须走 `ResNet50MaskEncoder.forward_multiscale`（本文件自带的展开），否则会经
+    `_resnet_forward_multiscale` 绕过 `mask_conv`、把 mask 悄悄丢掉。
+
 层次：模型层，只依赖 `src/models/` 内的编码器、时序模块与分类头。
 线程/生命周期：纯 `nn.Module`，无可变全局状态；`mask_mode` 只是评估期的诊断开关。
 """
@@ -38,6 +43,7 @@ from src.models.img_geo_model import (
     resolve_geometry_config,
 )
 from src.models.img_only_model import ImageTemporalEncoder
+from src.models.multiscale import MultiScaleFusion, resolve_ms_layers
 
 
 class ResNet50MaskEncoder(ResNet50Encoder):
@@ -122,6 +128,67 @@ class ResNet50MaskEncoder(ResNet50Encoder):
         pooled = torch.flatten(resnet.avgpool(x), 1)
         return (pooled, []) if return_hidden_states else pooled
 
+    def forward_multiscale(self, gray, mask, layers):
+        """逐帧编码灰度图（+ 可选 mask），并额外收集中间层特征图（多尺度旁路用）。
+
+        覆盖 `ResNet50Encoder.forward_multiscale`：继承下来的版本走
+        `_resnet_forward_multiscale`，只吃灰度图、**不经过 `mask_conv`**，会静默丢掉 mask。
+
+        Args:
+            gray: `[N, 3, H, W]` 灰度图（3 通道复制，与 baseline 一致）。
+            mask: `[N, mask_channels, H, W]` 器官 one-hot（float32）；`mask_channels == 0`
+                时必须显式传 `None`（故意不给默认值：基类签名里第二个位置是 `layers`，
+                留默认值会让“按基类习惯传两层参”的调用把层号错当成 mask）。
+            layers: 要收集的层号序列，元素在 `1..4` 内（`layer1..layer4`），可乱序、可重复。
+                **必填**：写错时宁可抛 `TypeError`，不要默默回退到“没有层”。
+
+        Returns:
+            `(pooled, feats)`：`pooled` 为 `[N, 2048]`，与 `forward(gray, mask)` 逐元素相同；
+            `feats` 为按层号升序排列的特征图列表，每项 `[N, C, H, W]`。
+
+        Raises:
+            ValueError: `layers` 为空、含非 `int`（含 `bool`）、或层号越界时抛出。
+
+        Note:
+            校验与 `img_encoder._resnet_forward_multiscale` / `resolve_ms_layers` 同口径，
+            但这里不依赖调用方先校验——本方法也可能是别人直接调的入口。
+            计算顺序与 `forward` 完全一致（同一批子模块、同样的“conv1 输出 + mask 一路插在
+            bn1 之前”），差别只是把 `layer1..layer4` 拆开以便收集中间输出。
+        """
+        resnet = self.resnet
+        stages = (resnet.layer1, resnet.layer2, resnet.layer3, resnet.layer4)
+
+        # 先物化：layers 可能是生成器，后面拼错误信息时不能再被迭代
+        requested = list(layers)
+        for layer in requested:
+            # bool 是 int 的子类，必须显式排掉；float / str 一律拒绝，不做 int() 静默截断
+            if isinstance(layer, bool) or not isinstance(layer, int):
+                raise ValueError(f"多尺度层号必须是整数，实际得到: {layer!r}")
+        wanted = sorted(set(requested))
+        if not wanted or wanted[0] < 1 or wanted[-1] > len(stages):
+            raise ValueError(
+                f"多尺度层号必须在 [1, {len(stages)}] 内且非空，实际得到: {requested!r}"
+            )
+
+        # 与 forward 完全相同的 stem：mask_channels > 0 时 mask 一路插在 conv1 与 bn1 之间
+        x = resnet.conv1(gray)
+        if self.mask_conv is not None:
+            x = x + self.mask_conv(mask)
+        x = resnet.bn1(x)
+        x = resnet.maxpool(resnet.relu(x))
+
+        collected = {}
+        for layer_idx, stage in enumerate(stages, start=1):
+            x = stage(x)
+            # 只留被选中的层，其余层的特征图不驻留内存（128 输入的 layer3 已是 8×8×1024）
+            if layer_idx in wanted:
+                collected[layer_idx] = x
+
+        pooled = torch.flatten(resnet.avgpool(x), 1)
+
+        # 按层号升序返回：融合时靠这个顺序对齐各层的通道数
+        return pooled, [collected[layer_idx] for layer_idx in wanted]
+
 
 class ImageMaskMultiheadClassifier(nn.Module):
     """图像 + mask（可选）+ 几何量（可选）的 gated 4 头分类器。
@@ -131,6 +198,10 @@ class ImageMaskMultiheadClassifier(nn.Module):
     载入（只缺 `mask_conv`），用于「mask 通道置零后应等价于 baseline」的等价性测试；
     `mask_channels == 0`（``data.add_mask: false``，mask 只用于算几何量）时没有
     `mask_conv`，参数名与 baseline 逐字相同，可以 `strict=True` 载入 baseline 权重。
+    开启多尺度时多出的 `multiscale.*` 与 baseline 同名（`norm` 之前、与 `norm` 同级），
+    所以 `multi_scale.layers` 与 `fusion_dim` 都相同时，baseline 的多尺度 checkpoint 也能
+    `strict=False` 载入（只缺 `mask_conv`）；层数或融合宽度不同则会因 `lateral` 条数 /
+    张量形状不匹配而加载失败，不属于“只缺 mask_conv”的情形。
 
     Args:
         num_classes: 与 `ImageMultiheadClassifier` 同义；多任务模式用 18。
@@ -146,13 +217,22 @@ class ImageMaskMultiheadClassifier(nn.Module):
             **零初始化**的线性投影 `geo_fusion`，把几何向量残差加到池化特征上；`"none"` /
             未给时不建任何几何参数（参数名与旧 checkpoint 完全一致）；`"only"` 被拒
             （那个场景应该用 `src.models.img_geo_model.GeometryOnlyClassifier`）。
+        multi_scale: 是否启用多尺度旁路（`model.image_encoder.multi_scale.enabled`）。
+            默认关闭；关闭时不创建任何新参数，参数键名 / 随机初始化顺序 / 旧 checkpoint
+            加载都与改动前一致。
+        ms_layers: 要融合的层号（层号从 1 开始，对应 ResNet 的 `layer1..layer4`）；
+            `None` 表示用该编码器系列的默认值（ResNet50 为 `[2, 4]`）。
+            仅 `multi_scale=True` 时解析与校验。
+        ms_fusion_dim: 融合图的通道宽度，默认 256。
         **_: 吸收 baseline 的 ViT 专用键（`patch_size` / `hidden_size` / `mlp_dim` /
             `num_layers` / `num_heads` / `img_size`）；本模型只支持 ResNet50，这些键不会被使用，
             之所以保留是为了让训练脚本的 `resolve_model_params` 产物能直接展开成实参。
 
     Raises:
-        ValueError: `mask_channels` 与输入张量通道数不一致时由 forward 抛出；`geometry`
-            的 `mode` 为 `"only"` 时构造期就报错。
+        ValueError: `geometry` 的 `mode` 为 `"only"` 时构造期就报错；`mask_channels` 与
+            输入张量通道数不一致时由 forward 抛出。
+        NotImplementedError: `multi_scale=True` 但编码器不是 ResNet 系列（由
+            `resolve_ms_layers` 抛出；本模型限定 ResNet50，正常路径到不了）。
     """
 
     #: 支持的编码器；首版只做 ResNet50（ViT 需要另写同构的并行 patch 卷积）
@@ -174,6 +254,9 @@ class ImageMaskMultiheadClassifier(nn.Module):
         conv_kernel_size=5,
         mask_mode="gt",
         geometry=None,
+        multi_scale=False,
+        ms_layers=None,
+        ms_fusion_dim=256,
         **_,
     ):
         super().__init__()
@@ -192,6 +275,21 @@ class ImageMaskMultiheadClassifier(nn.Module):
             mask_channels=self.mask_channels,
         )
         encoder_dim = self.image_encoder.output_dim
+
+        # 多尺度旁路：位置与 img baseline 一致（在 norm 之前）。关闭时不建任何参数，
+        # 因此参数键名与旧 checkpoint 完全一致
+        self.multi_scale = bool(multi_scale)
+        self.ms_layers = None
+        self.multiscale = None
+        if self.multi_scale:
+            self.ms_layers = resolve_ms_layers(model_name, ms_layers)
+            stage_channels = self.image_encoder.ms_stage_channels
+            self.multiscale = MultiScaleFusion(
+                in_channels=[stage_channels[layer] for layer in self.ms_layers],
+                out_dim=encoder_dim,
+                fusion_dim=ms_fusion_dim,
+            )
+
         self.norm = nn.LayerNorm(encoder_dim)
         self.temporal = ImageTemporalEncoder(
             d_model=encoder_dim,
@@ -281,12 +379,21 @@ class ImageMaskMultiheadClassifier(nn.Module):
             elif self.mask_mode == "shuffle":
                 mask = mask[torch.randperm(batch, device=mask.device)]
 
-        feats = self.image_encoder(
-            gray.reshape(batch * frames, 3, height, width),
+        # 逐帧编码：关闭多尺度时只取池化特征（与改动前逐元素相同）；开启时额外走编码器的
+        # forward_multiscale 收集中间层，融合后残差相加（proj 零初始化，第 0 步不改输出）
+        gray_flat = gray.reshape(batch * frames, 3, height, width)
+        mask_flat = (
             mask.reshape(batch * frames, self.mask_channels, height, width)
             if self.mask_channels > 0
-            else None,
+            else None
         )
+        if self.multiscale is None:
+            feats = self.image_encoder(gray_flat, mask_flat)
+        else:
+            pooled_feats, ms_feats = self.image_encoder.forward_multiscale(
+                gray_flat, mask_flat, self.ms_layers
+            )
+            feats = pooled_feats + self.multiscale(ms_feats)
         feats = self.norm(feats).reshape(batch, frames, -1)
         pooled = self.temporal(feats)   # 时序聚合（中心帧读出）
 

@@ -51,6 +51,8 @@ TEST_SCRIPTS = (
     "test_img_organ.py",
     # 整句帧缓存（阶段 B）：逐位一致 / 错误路径 / spawn / 构建确定性 / 端到端冒烟
     "test_frame_cache.py",
+    # 多尺度接入 img_mask / fusion / contrast：关闭态兼容 / 第 0 步等价 / mask 不丢 / 优化器分组
+    "test_ms_pipelines.py",
 )
 
 
