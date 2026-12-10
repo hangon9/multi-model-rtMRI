@@ -49,6 +49,8 @@ TEST_SCRIPTS = (
     "test_img_geo.py",
     # img_organ：预测软 mask + 器官 masked pooling（假数据，CPU）
     "test_img_organ.py",
+    # img_organ 的音频 + 几何量支线（三模态教师）：兼容性 / 零初始化残差 / 分组 / 评估接入
+    "test_img_organ_fusion.py",
     # 整句帧缓存（阶段 B）：逐位一致 / 错误路径 / spawn / 构建确定性 / 端到端冒烟
     "test_frame_cache.py",
     # 多尺度接入 img_mask / fusion / contrast：关闭态兼容 / 第 0 步等价 / mask 不丢 / 优化器分组

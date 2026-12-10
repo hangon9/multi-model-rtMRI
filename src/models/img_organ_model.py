@@ -15,6 +15,14 @@
          → concat[GAP(F), f_1..f_4]      → Linear(5·D → encoder_dim)，零初始化
          → 与「主干池化特征 + 多尺度特征」残差相加 → norm → temporal → classifier
 
+    两条**可选**支线（默认全关，关闭时参数键与旧 checkpoint 逐字相同），用于把本模型
+    扩成三模态强教师：
+
+    - 音频（``model.organ_fusion.enabled``）：``AudioBranch`` → 与图像侧特征经
+      ``FusionModule``（concat / gated）融合；
+    - 几何量（``model.geometry.mode == "fuse"``）：``GeometryEncoder`` → **零初始化**
+      线性投影 → 残差加到融合特征上（第 0 步输出等于「无几何支线」的版本）。
+
 关键设计（改之前先读）：
     - **训练和推理都用预测的软 mask 做 pooling**，真值 mask 只用来算分割损失。若训练时用
       真值 pooling、推理时用预测值，pooling 输入的分布会在训练与测试之间不一致（exposure
@@ -29,10 +37,15 @@
 非职责：
     - 不读 mask 文件、不做图像/mask 预处理与仿射（在 ``data/USCAnnot16Loader.py``）；
     - 不算分割损失 / Dice（在 ``train_img_organ.py``：那里才知道目标分辨率与权重）；
-    - 不 import ``img_mask_model``（oracle 流水线），本文件是独立流水线。
+    - 不 import ``img_mask_model``（oracle 上界流水线）：本文件是独立的可部署流水线，
+      真值 mask **永远**只作为分割监督，不当像素输入。
+
+外部依赖（共享组件，按 ``AGENTS.md`` 的复用边界可引入）：
+    - ``multimodal_fusion.AudioBranch`` / ``FusionModule``：音频分支与两路融合；
+    - ``img_geo_model`` 的几何编码器与 ``apply_geo_mode``：几何支线只在那里定义一次。
 
 层次：模型层，只依赖 ``src/models/`` 内的编码器、多尺度融合、时序模块与分类头。
-线程/生命周期：纯 ``nn.Module``，无可变全局状态。
+线程/生命周期：纯 ``nn.Module``，无可变全局状态；``geo_mode`` 只是评估期诊断开关。
 """
 
 import torch
@@ -41,7 +54,13 @@ import torch.nn.functional as F
 
 from src.models.classifier import ClassificationHead
 from src.models.img_encoder import build_image_encoder
+from src.models.img_geo_model import (
+    apply_geo_mode,
+    build_geometry_encoder,
+    resolve_geometry_config,
+)
 from src.models.img_only_model import ImageTemporalEncoder
+from src.models.multimodal_fusion import AudioBranch, FusionModule
 from src.models.multiscale import MultiScaleFusion, resolve_ms_layers
 
 #: 器官数，必须等于 ``data.mask_values`` 的长度（4 个器官 one-hot）
@@ -54,6 +73,74 @@ DEFAULT_ORGAN_EPS = 1e-3
 #: 器官默认名字，与 ``data.mask_values`` 的**顺序**一一对应（灰度 1→tongue、2→velum、
 #: 3→upper_lips、4→lower_lips）。名字只影响日志与图例，不参与参数形状。
 DEFAULT_ORGAN_NAMES = ("tongue", "velum", "upper_lips", "lower_lips")
+
+#: ``model.organ_fusion`` 的默认值；模型内各 .get 的兜底取值与这里一一对应
+DEFAULT_ORGAN_FUSION_CFG = {
+    "enabled": False,          # 音频分支总开关；关闭时不建任何音频/融合参数
+    "fusion_type": "concat",   # concat → 2·fusion_dim；gated → fusion_dim
+    "fusion_dim": 256,
+    "dropout": 0.1,
+}
+#: 支持的融合方式，与 ``multimodal_fusion.FusionModule`` 接受的集合相同
+ORGAN_FUSION_TYPES = ("concat", "gated")
+#: 单模态诊断可置空的模态名（``force_drop_modality`` 的合法取值）
+ABLATE_MODES = ("image", "audio", "geometry")
+
+
+def resolve_organ_fusion_cfg(cfg) -> dict:
+    """解析 ``model.organ_fusion`` 块，训练与推理共用同一入口。
+
+    Args:
+        cfg: ``model.organ_fusion`` 子树；``None`` 或空字典表示不启用音频分支。
+
+    Returns:
+        新字典，含 ``enabled`` / ``fusion_type`` / ``fusion_dim`` / ``dropout``。
+
+    Raises:
+        ValueError: ``fusion_type`` 不在 :data:`ORGAN_FUSION_TYPES` 内、``fusion_dim < 1``、
+            或 ``dropout`` 不在 ``[0, 1)`` 内。
+
+    Note:
+        音频骨干（``model.audio_backbone`` / ``audio_encoder``）不在这里解析：它们由
+        ``train_img_organ.resolve_organ_model_params`` 原样透传，缺失时在模型构造期报错
+        ——两个解析器各自只负责自己那部分，避免「配置合法但构造缺参」的半截校验。
+    """
+    cfg = dict(cfg or {})
+    fusion_type = str(
+        cfg.get("fusion_type", DEFAULT_ORGAN_FUSION_CFG["fusion_type"])
+    ).lower()
+    if fusion_type not in ORGAN_FUSION_TYPES:
+        raise ValueError(
+            f"model.organ_fusion.fusion_type 只能是 {list(ORGAN_FUSION_TYPES)}，"
+            f"实际得到: {fusion_type!r}"
+        )
+    fusion_dim = int(cfg.get("fusion_dim", DEFAULT_ORGAN_FUSION_CFG["fusion_dim"]))
+    if fusion_dim < 1:
+        raise ValueError(f"model.organ_fusion.fusion_dim 必须 >= 1，实际 {fusion_dim}")
+    dropout = float(cfg.get("dropout", DEFAULT_ORGAN_FUSION_CFG["dropout"]))
+    if not 0.0 <= dropout < 1.0:
+        raise ValueError(f"model.organ_fusion.dropout 应在 [0, 1) 内，实际 {dropout}")
+    return {
+        "enabled": bool(cfg.get("enabled", DEFAULT_ORGAN_FUSION_CFG["enabled"])),
+        "fusion_type": fusion_type,
+        "fusion_dim": fusion_dim,
+        "dropout": dropout,
+    }
+
+
+def ablate_with_batch_mean(features: torch.Tensor) -> torch.Tensor:
+    """用 batch 均值替换某一路特征：形状不变，但样本间不再有区分信息。
+
+    Args:
+        features: ``[B, D]`` 的池化特征。
+
+    Returns:
+        同形状张量；``B == 1`` 时等于原特征（该样本就是均值），此时诊断无意义。
+
+    Note:
+        只服务评估期的单模态诊断（``force_drop_modality``），不创造参数、不改训练路径。
+    """
+    return features.mean(dim=0, keepdim=True).expand_as(features).contiguous()
 
 
 def _group_count(dim: int) -> int:
@@ -253,16 +340,25 @@ class ImageOrganMultiheadClassifier(nn.Module):
         organ_eps: masked pooling 分母的稳定项。
         num_organs: 器官数，默认 4，必须等于 ``data.mask_values`` 的长度。
         organ_names: 器官名字（仅日志/图注）；``None`` 用 :data:`DEFAULT_ORGAN_NAMES`。
+        audio: 音频分支配置 ``{"backbone": model.audio_backbone, "encoder": model.audio_encoder}``；
+            ``None`` 表示不建音频分支（``organ_fusion.enabled`` 为真时必须给，否则报错）。
+        organ_fusion: ``model.organ_fusion`` 配置块，经 :func:`resolve_organ_fusion_cfg` 解析；
+            ``enabled`` 为假时不建任何音频/融合参数。
+        geometry: ``model.geometry`` 配置块；``mode == "fuse"`` 时建几何编码器 +
+            零初始化残差投影，``"none"`` / 未给时不建任何几何参数。
 
     Raises:
         ValueError: ``multi_scale=False``（没有融合图可用）、``num_organs`` 非法、
-            或 ``organ_names`` 长度与 ``num_organs`` 不一致时抛出。
+            ``organ_names`` 长度与 ``num_organs`` 不一致、``organ_fusion.enabled`` 为真但
+            ``audio`` 缺失、或 ``geometry.mode == "only"`` 时抛出。
         NotImplementedError: ``multi_scale=True`` 但编码器不是 ResNet 系列（ViT 的多尺度
             尚未实现，见 :func:`src.models.multiscale.resolve_ms_layers`）。
 
     Note:
         模型只取输入的**前 3 通道**，因此训练期带 mask 的 ``[B,T,7,H,W]`` 与推理期纯图像的
-        ``[B,T,3,H,W]`` 走同一条前向路径，输出逐元素相同（第 6 节测试项 2）。
+        ``[B,T,3,H,W]`` 走同一条前向路径，输出逐元素相同。
+        新增模块全部在 ``self.classifier`` **之后**创建：关闭时参数键集合与随机初始化顺序
+        均与改造前一致，旧 checkpoint 可以 ``strict=True`` 加载。
     """
 
     def __init__(
@@ -292,6 +388,9 @@ class ImageOrganMultiheadClassifier(nn.Module):
         organ_eps: float = DEFAULT_ORGAN_EPS,
         num_organs: int = NUM_ORGANS,
         organ_names=None,
+        audio=None,
+        organ_fusion=None,
+        geometry=None,
     ):
         """构建编码器、多尺度融合、器官头、时序模块与分类头；参数含义见类 docstring。"""
         super().__init__()
@@ -354,9 +453,20 @@ class ImageOrganMultiheadClassifier(nn.Module):
             conv_kernel_size=conv_kernel_size,
             dropout=dropout,
         )
+        # ---- 音频支线的元信息：只算维度，不建参数，因此不影响随机初始化顺序 ----
+        self.organ_fusion_cfg = resolve_organ_fusion_cfg(organ_fusion)
+        #: 分类头真正吃到的特征维度：无音频时就是图像侧维度（与改造前一致）；
+        #: concat 融合是 2·fusion_dim，gated 是 fusion_dim
+        self.fused_dim = (
+            self.organ_fusion_cfg["fusion_dim"]
+            * (2 if self.organ_fusion_cfg["fusion_type"] == "concat" else 1)
+            if self.organ_fusion_cfg["enabled"]
+            else encoder_dim
+        )
+
         self.classifier = ClassificationHead(
             input_type="pooled",
-            input_dim=encoder_dim,
+            input_dim=self.fused_dim,
             hidden_dim=clf_hidden_dim,
             dropout=dropout,
             classification_task=classification_task,
@@ -364,25 +474,99 @@ class ImageOrganMultiheadClassifier(nn.Module):
             gated=True,
         )
 
-    def forward(self, image, classification_task=None):
-        """逐帧编码 + 器官 pooling → 时序聚合 → 四头（或单头）分类。
+        # ---- 音频支线（model.organ_fusion）----
+        # 放在 classifier 之后创建：关闭时一行都不多，旧 checkpoint 的键集合与初始化
+        # 顺序不受影响
+        self.audio_branch = None
+        self.fusion = None
+        if self.organ_fusion_cfg["enabled"]:
+            if not audio:
+                raise ValueError(
+                    "model.organ_fusion.enabled 为真时必须给出 model.audio_backbone 与 "
+                    "model.audio_encoder（否则音频分支无从构建）"
+                )
+            self.audio_branch = AudioBranch(
+                backbone_cfg=audio.get("backbone") or {},
+                encoder_cfg=audio.get("encoder") or {},
+            )
+            self.fusion = FusionModule(
+                img_dim=encoder_dim,
+                audio_dim=self.audio_branch.output_dim,
+                fusion_cfg=self.organ_fusion_cfg,
+            )
+            # 分类头已按推算的 fused_dim 建好；与 FusionModule 实际输出不一致就是推导错了
+            if self.fusion.output_dim != self.fused_dim:
+                raise ValueError(
+                    f"融合输出维度 {self.fusion.output_dim} 与推断的 fused_dim "
+                    f"{self.fused_dim} 不一致（fusion_type={self.organ_fusion_cfg['fusion_type']}）"
+                )
+
+
+        # ---- 几何支线（model.geometry.mode == "fuse"）----
+        self.geo_cfg = resolve_geometry_config(geometry)
+        self.geometry = None
+        self.geo_fusion = None
+        if self.geo_cfg["mode"] == "fuse":
+            self.geometry = build_geometry_encoder(self.geo_cfg)
+            # 零初始化：第 0 步的输出去与「无几何支线」逐元素相同，等价于以那份权重热启动
+            self.geo_fusion = nn.Linear(self.geometry.out_dim, self.fused_dim)
+            nn.init.zeros_(self.geo_fusion.weight)
+            nn.init.zeros_(self.geo_fusion.bias)
+            #: 几何量的评估期诊断开关（``img_geo_model.GEO_MODES``）；训练时恒为 ``gt``。
+            #: 只在真有几何支线时定义——无支线的 ckpt 不应出现这个概念
+            self.geo_mode = "gt"
+        elif self.geo_cfg["mode"] == "only":
+            raise ValueError(
+                "ImageOrganMultiheadClassifier 不支持 model.geometry.mode == \"only\"："
+                "只用几何量请用 src.models.img_geo_model.GeometryOnlyClassifier"
+            )
+
+    def forward(
+        self,
+        image,
+        classification_task=None,
+        audio=None,
+        geometry=None,
+        force_drop_modality=None,
+    ):
+        """逐帧编码 + 器官 pooling →（可选）音频融合 →（可选）几何残差 → 四头分类。
 
         Args:
             image: ``[B, C, H, W]``（单帧）或 ``[B, T, C, H, W]``（多帧窗口）。``C`` 至少为
-                3：训练期数据层给出 ``3 + 4``（后 4 通道是器官 one-hot），推理期只有 3 通道，
-                本方法只取前 3 通道，两种情况输出相同。
+                3：训练期数据层给出 ``3 + 4``（后 4 通道是器官 one-hot），推理期可以只有
+                3 通道；本方法只取前 3 通道，两种输入输出相同。
             classification_task: 覆盖构造时的 ``classification_task``；``None`` 用实例默认值。
+            audio: ``[B, L]`` 波形（居中对齐到中心帧），由数据层在 modalities 含 ``audio``
+                时提供。未建音频分支时忽略；建了而这里为 ``None`` 则报错。
+            geometry: ``[B, T, 48]``（或 ``[B, 48]``）逐帧几何量，数据层在
+                ``model.geometry.mode != "none"`` 时提供。未建几何支线时忽略。
+            force_drop_modality: 评估期单模态诊断开关，``None`` 为正常前向；``"image"`` /
+                ``"audio"`` / ``"geometry"`` 把该路特征换成 batch 均值。训练时恒为 ``None``。
 
         Returns:
             字典：
 
             - ``logits``：多任务下是 dict（四个头 + ``all_logits`` / ``classification_task``），
               单任务下是 ``[B, num_classes]``；
-            - ``pooled_embedding``：``[B, D]``，时序聚合后的特征（蒸馏/对比损失可复用）；
+            - ``pooled_embedding``：``[B, fused_dim]``，融合后的表征（蒸馏/对比损失可复用）；
+            - ``fused_embedding``：与 ``pooled_embedding`` 同一个张量，供蒸馏教师接口读；
+            - ``pooled_img``：``[B, D]``，图像侧（含器官 pooling）的表征，用于诊断；
+            - ``pooled_audio``：``[B, D_a]``，无音频分支时为 ``None``；
             - ``seg_logits``：``[B, T, 5, h, w]``，辅助分割头的原始输出（未上采样）；训练脚本
               把它插值到 GT 尺寸再算 CE + Dice，评估脚本忽略该键。
+
+        Raises:
+            ValueError: 构建了音频/几何支线却缺对应输入（配置与数据层不一致）；或
+                ``force_drop_modality`` 取值非法、对该模型无意义（例如无音频分支却要求丢
+                音频）。这些情况必须响亮失败：静默跑下去会得到一个「支线恒为 0」的模型。
         """
-        # 兼容单帧 [B, C, H, W] 与多帧 [B, T, C, H, W]
+        if force_drop_modality not in (None,) + ABLATE_MODES:
+            raise ValueError(
+                f"force_drop_modality 只能是 None 或 {list(ABLATE_MODES)}，"
+                f"实际得到: {force_drop_modality!r}"
+            )
+
+        # ---- 图像侧：逐帧多尺度融合 + 器官 pooling → 时序聚合（与改造前逐元素一致）----
         if image.dim() == 4:
             image = image.unsqueeze(1)
         B, T, C, H, W = image.shape
@@ -393,28 +577,67 @@ class ImageOrganMultiheadClassifier(nn.Module):
 
         # 融合图只算一次：多尺度残差与器官头共用同一张图，重复调用 fuse_map 等于白跑两遍
         pooled, ms_feats = self.image_encoder.forward_multiscale(flat, self.ms_layers)
-        fused = self.multiscale.fuse_map(ms_feats)
+        fused_map = self.multiscale.fuse_map(ms_feats)
         ms_residual = self.multiscale.proj(
-            F.adaptive_avg_pool2d(fused, 1).flatten(1)
+            F.adaptive_avg_pool2d(fused_map, 1).flatten(1)
         )
-        organ_out = self.organ(fused)
+        organ_out = self.organ(fused_map)
 
         feats = pooled + ms_residual + organ_out["residual"]  # [B*T, D]
         feats = self.norm(feats).reshape(B, T, -1)            # [B, T, D]
-        pooled_seq = self.temporal(feats)                     # [B, D]（中心帧读出）
+        pooled_img = self.temporal(feats)                     # [B, D]（中心帧读出）
+
+        # ---- 音频支线 + 两路融合：未启用时 fused 就是图像侧特征 ----
+        pooled_audio = None
+        if self.audio_branch is not None:
+            if audio is None:
+                raise ValueError(
+                    "model.organ_fusion.enabled 需要 batch['audio']；"
+                    "请检查 data.modalities（三阶段是否含 audio）"
+                )
+            pooled_audio, _ = self.audio_branch(audio)
+            if force_drop_modality == "audio":
+                pooled_audio = ablate_with_batch_mean(pooled_audio)
+            elif force_drop_modality == "image":
+                pooled_img = ablate_with_batch_mean(pooled_img)
+            fused = self.fusion(pooled_img, pooled_audio)
+        else:
+            if force_drop_modality in ("audio", "image"):
+                raise ValueError(
+                    f"本模型没有音频分支（organ_fusion.enabled=false），"
+                    f"无法做 {force_drop_modality!r} 单模态诊断"
+                )
+            fused = pooled_img
+
+        # ---- 几何支线：零初始化残差，第 0 步不改输出（等价于以无支线权重热启动）----
+        if self.geometry is not None:
+            if geometry is None:
+                raise ValueError(
+                    "model.geometry.mode == \"fuse\" 需要 batch['geometry']；"
+                    "请检查 data.modalities（三阶段都要含 mask）与 model.geometry.mode"
+                )
+            geo_vec = self.geometry(apply_geo_mode(geometry, self.geo_mode))
+            if force_drop_modality == "geometry":
+                geo_vec = ablate_with_batch_mean(geo_vec)
+            fused = fused + self.geo_fusion(geo_vec)
+        elif force_drop_modality == "geometry":
+            raise ValueError(
+                "本模型没有几何支线（model.geometry.mode=none），无法做 'geometry' 诊断"
+            )
+
         active_task = (
             self.classification_task
             if classification_task is None
             else classification_task
         )
-        logits = self.classifier(pooled_seq, classification_task=active_task)
+        logits = self.classifier(fused, classification_task=active_task)
 
         seg_logits = organ_out["seg_logits"]
-        seg_logits = seg_logits.reshape(
-            B, T, seg_logits.shape[1], seg_logits.shape[2], seg_logits.shape[3]
-        )
         return {
             "logits": logits,
-            "pooled_embedding": pooled_seq,
-            "seg_logits": seg_logits,
+            "pooled_embedding": fused,
+            "fused_embedding": fused,
+            "pooled_img": pooled_img,
+            "pooled_audio": pooled_audio,
+            "seg_logits": seg_logits.reshape(B, T, *seg_logits.shape[1:]),
         }

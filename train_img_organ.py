@@ -9,9 +9,19 @@
 3. 验证期额外算每个器官的 Dice（只看前 ``train.seg_eval_batches`` 个 batch；验证集已在
    ``shuffle_val_dataframe`` 里全局打乱，取前几批就是随机子集）。
 
-mask 的读取口径：``data.modalities.train`` / ``data.modalities.val`` 含 ``mask``，``.eval`` 不含。
+mask 的读取口径：缺省（两条支线全关）时 ``data.modalities.train`` / ``.val`` 含 ``mask``、
+``.eval`` 不含；``model.geometry.mode != "none"`` 时 ``.eval`` 也必须含（几何量由真值 mask 推出）。
 训练与验证 loader 都读 GT mask（val 靠 ``phase="val"``，缺省继承 train），推理入口按
-``data.modalities.eval`` 只给 3 通道图像——模型本身只取前 3 通道，两条路径逐元素同构。
+``data.modalities.eval`` 决定通道数——模型本身只取前 3 通道，两条路径逐元素同构。
+
+两种可选的额外模态（都不改变上面的图像通路）：
+
+- ``model.geometry.mode != "none"``：多一路逐帧几何量（batch 里多 ``geometry`` 键，由
+  真值 mask 推出，所以三阶段都要读 mask）；
+- ``model.organ_fusion.enabled: true``：多一路音频 + 两路融合（batch 里多 ``audio`` 键）。
+
+同时开启时模型就不再可部署（推理也要 mask 与音频），它存在的目的是当蒸馏教师的
+上界实验：``docs/plans/img_organ_audio_geo_plan.md``。
 
 不 import `img_mask_model.py` / `train_img_mask.py`：那是 oracle（推理也用真值 mask）的
 不可部署上界，与本流水线是两条独立实验线。
@@ -31,24 +41,33 @@ from data.splits import (
     check_pipeline_modalities,
     create_dataloader,
     make_train_test_split,
+    resolve_add_mask,
     resolve_modalities,
 )
+from src.eval.f1 import (
+    collect_predictions_for_f1,
+    finalize_f1_scores,
+    new_f1_buffers,
+)
+from src.models.img_geo_model import resolve_geometry_config
 from src.models.img_organ_model import (
     DEFAULT_ORGAN_EPS,
     DEFAULT_ORGAN_NAMES,
     NUM_ORGANS,
     SEG_CLASSES,
     ImageOrganMultiheadClassifier,
+    resolve_organ_fusion_cfg,
 )
 from utils.logger import TrainingLogger
 from utils.model_params import log_model_params
 
 # 复用 img baseline 的组件：数据划分、损失、权重、验证循环与选模口径都不重写，
-# 这样 E0（baseline）/ E1（多尺度）/ E3（本方案）之间只有「模型结构 + 分割损失」的差别
+# 这样 E0（baseline）/ E1（多尺度）/ E3（本方案）之间只有「模型结构 + 分割损失」的差别。
+# ``evaluate`` 不在这里引入：它只传 ``image``，对带音频/几何支线的模型会静默退化成图像指标，
+# 本文件另写 ``evaluate_organ``（见下文）。
 from train_img_baseline import (
     build_loss_from_config,
     compute_accuracy,
-    evaluate,
     get_bce_pos_weight,
     get_class_weights,
     get_fold_indices,
@@ -95,27 +114,30 @@ def _is_no_decay_param(name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 def resolve_organ_model_params(config, classification_task: str) -> dict:
-    """在 baseline 的模型实参上补器官头的键，供日志与构造共用。
+    """在 baseline 的模型实参上补器官头、音频与几何支线的键，供日志与构造共用。
 
     Args:
         config: 完整训练配置。读取 ``model.image_encoder``（含 ``multi_scale``）、
-            ``model.classifier``、``model.image_temporal``、``model.organ`` 与
-            ``data.mask_values``。
+            ``model.classifier``、``model.image_temporal``、``model.organ``、
+            ``model.organ_fusion``、``model.audio_backbone`` / ``audio_encoder``、
+            ``model.geometry`` 与 ``data.mask_values``。
         classification_task: ``""`` 表示四头多任务，否则为单任务名。
 
     Returns:
         dict，键名与 :class:`ImageOrganMultiheadClassifier.__init__` 的形参名一致；日志里
         记录的取值就是构造函数真正收到的取值。``organ_names`` 在配置里没写 ``model.organ.names``
         时显式回退到 :data:`DEFAULT_ORGAN_NAMES`（tongue / velum / upper_lips / lower_lips）。
+        ``audio`` 在音频分支关闭时为 ``None``（模型据此完全不建音频参数）。
 
     Raises:
-        ValueError: ``multi_scale.enabled`` 不为真（没有融合图可用），或 ``data.mask_values``
-            不是 4 个器官灰度值时抛出。
+        ValueError: ``multi_scale.enabled`` 不为真（没有融合图可用）、``data.mask_values``
+            不是 4 个器官灰度值、``model.geometry.mode == "only"``（那是另一条流水线）、
+            或 ``organ_fusion.enabled`` 为真但缺 ``audio_backbone``。
 
     Note:
         复用 ``train_img_baseline.resolve_model_params`` 让多尺度的三个键与 baseline /
         推理侧走同一个解析入口（``multiscale.resolve_ms_config``），避免训练与评估建出
-        不同构的模型。
+        不同构的模型；``geometry`` / ``organ_fusion`` 同样走模型文件里的解析入口。
     """
     params = resolve_model_params(config, classification_task)
     if not params["multi_scale"]:
@@ -130,7 +152,15 @@ def resolve_organ_model_params(config, classification_task: str) -> dict:
             f"data.mask_values 必须是 {NUM_ORGANS} 个器官灰度值，实际得到: {mask_values!r}"
         )
 
-    organ_cfg = config.get("model", {}).get("organ", {}) or {}
+    model_cfg = config.get("model", {}) or {}
+    geo_cfg = resolve_geometry_config(model_cfg.get("geometry"))
+    # 纯几何模型是另一条流水线（没有图像编码器），在这里报错才能指向本脚本的语境
+    if geo_cfg["mode"] == "only":
+        raise ValueError(
+            "train_img_organ.py 不支持 model.geometry.mode == \"only\"："
+            "只用几何量请用 configs/img_geo_only_ResNet50.yaml + train_img_mask.py"
+        )
+    organ_cfg = model_cfg.get("organ", {}) or {}
     params.update(
         {
             "organ_pooling": bool(organ_cfg.get("organ_pooling", True)),
@@ -139,34 +169,83 @@ def resolve_organ_model_params(config, classification_task: str) -> dict:
             "num_organs": NUM_ORGANS,
             # 名字只用于日志 / 图例：显式回退到默认名字，避免日志里出现 ``list(None)``
             "organ_names": list(organ_cfg.get("names") or DEFAULT_ORGAN_NAMES),
+            "organ_fusion": resolve_organ_fusion_cfg(model_cfg.get("organ_fusion")),
+            "audio": None,
+            "geometry": geo_cfg,
         }
     )
+
+    # 音频骨干缺失时不能默默建成「随机初始化的默认 backbone」：那会把实验对象悄悄换掉
+    if params["organ_fusion"]["enabled"]:
+        backbone = model_cfg.get("audio_backbone") or {}
+        if not backbone.get("model_name"):
+            raise ValueError(
+                "model.organ_fusion.enabled 为真时必须给出 model.audio_backbone.model_name"
+                "（以及 model.audio_encoder）"
+            )
+        params["audio"] = {
+            "backbone": backbone,
+            "encoder": model_cfg.get("audio_encoder") or {},
+        }
     return params
 
 
+def resolve_organ_required_modalities(config) -> dict[str, set[str]]:
+    """按模型开关算出三阶段真正需要的模态集合（启动自检用）。
+
+    Args:
+        config: 完整训练配置；只读 ``model.organ_fusion`` / ``model.geometry`` 与 ``data``。
+
+    Returns:
+        ``{"train": set, "val": set, "eval": set}``，可直接交给
+        :func:`data.splits.check_pipeline_modalities`。
+
+    Note:
+        train / val 恒需 mask：分割 GT 是从 ``image`` 的后 4 通道还原的，没有 mask 通道就没有
+        监督信号。eval 侧的 mask 只由几何支线引入（几何量从真值 mask 算），分割损失在评估
+        阶段不参与；音频三个阶段都必需（融合模型推理也吃音频）。
+    """
+    model_cfg = config.get("model", {}) or {}
+    audio_on = resolve_organ_fusion_cfg(model_cfg.get("organ_fusion"))["enabled"]
+    geo_on = resolve_geometry_config(model_cfg.get("geometry"))["mode"] != "none"
+
+    train_val = {"image", "mask"}
+    if audio_on:
+        train_val.add("audio")
+    eval_set = {"image"}
+    if audio_on:
+        eval_set.add("audio")
+    if geo_on:
+        eval_set.add("mask")
+    return {"train": train_val, "val": set(train_val), "eval": eval_set}
+
+
 def build_optimizer_organ(model, config, logger=None):
-    """按参数前缀分组构建 AdamW，比 baseline 多一个 ``organ`` 组。
+    """按参数前缀分组构建 AdamW，比 baseline 多 ``organ`` / 音频 / 融合 / 几何 四类组。
 
     分组：``image_encoder.`` / ``multiscale.`` / ``temporal.`` / ``classifier.`` /
-    ``organ.``，每组再按是否权重衰减拆成 decay / no_decay 两个子组。
+    ``organ.`` / ``audio_branch.backbone.`` / ``audio_branch.``（其余）/ ``fusion.`` /
+    ``geometry.`` + ``geo_fusion.``，每组再按是否权重衰减拆成 decay / no_decay 两个子组。
 
     Args:
         model: 待优化的 :class:`ImageOrganMultiheadClassifier`。
         config: 完整配置；读 ``train.lr_image_encoder`` / ``lr_image_multiscale`` /
-            ``lr_organ`` / ``lr_image_temporal`` / ``lr_classifier`` / ``weight_decay``。
+            ``lr_organ`` / ``lr_image_temporal`` / ``lr_classifier`` / ``lr_audio_backbone`` /
+            ``lr_audio_encoder`` / ``lr_fusion`` / ``lr_geometry`` / ``weight_decay``。
         logger: 可选日志器，用于输出每组参数统计。
 
     Returns:
-        配置好的 ``AdamW``。
+        配置好的 ``AdamW``。音频/几何关闭时这些组为空，会被直接跳过，参数组与改造前一致。
 
     Raises:
-        ValueError: 没有任何可训练参数时抛出。
+        ValueError: 没有任何可训练参数，或有参数的前缀不在分组表里（说明新模块漏了一组）。
 
     Note:
         ``organ.*`` 单独成组是必需的：残差投影是零初始化、分割头是全新模块，跟着编码器
         学习率（ViT 常见 1e-5）会几乎不动；``train.lr_organ`` 缺省等于 ``lr_classifier``。
-        ``multiscale.*`` 仍留在 ``image_multiscale`` 组（沿用阶段 0 的键），与
-        ``organ.*`` 分开是因为两者可能需要不同步长做消融。
+        ``geometry.*`` / ``geo_fusion.*`` 同属几何组：一个是编码器、一个是零初始化残差投影，
+        两者必须同步长，否则“支线长不出来”会被误读成“几何没用”。
+        前缀不匹配时不再兜底归进编码器组：静默归组会把新模块的学习率悄悄换掉。
     """
     train_cfg = config.get("train", {})
     encoder_lr = float(train_cfg.get("lr_image_encoder", 1e-4))
@@ -175,9 +254,24 @@ def build_optimizer_organ(model, config, logger=None):
     # 多尺度与器官头都是零初始化 / 全新模块，默认取「分类头量级」的学习率
     multiscale_lr = float(train_cfg.get("lr_image_multiscale", classifier_lr))
     organ_lr = float(train_cfg.get("lr_organ", classifier_lr))
+    # 音频/融合的缺省值跟随 multimodal_fusion 的配置口径（部分冻结的骨干用小步长）
+    audio_backbone_lr = float(train_cfg.get("lr_audio_backbone", 3.0e-5))
+    audio_encoder_lr = float(train_cfg.get("lr_audio_encoder", 1e-4))
+    fusion_lr = float(train_cfg.get("lr_fusion", 3.0e-4))
+    geometry_lr = float(train_cfg.get("lr_geometry", classifier_lr))
     weight_decay = float(train_cfg.get("weight_decay", 0.0))
 
-    groups = ("image_encoder", "image_multiscale", "image_temporal", "classifier", "organ")
+    groups = (
+        "image_encoder",
+        "image_multiscale",
+        "image_temporal",
+        "classifier",
+        "organ",
+        "audio_backbone",
+        "audio_encoder",
+        "fusion",
+        "geometry",
+    )
     buckets = {f"{group}_{decay}": [] for group in groups for decay in ("decay", "no_decay")}
 
     for name, param in model.named_parameters():
@@ -194,8 +288,21 @@ def build_optimizer_organ(model, config, logger=None):
             group = "classifier"
         elif name.startswith("organ."):
             group = "organ"
+        elif name.startswith("audio_branch.backbone."):
+            group = "audio_backbone"
+        elif name.startswith("audio_branch."):
+            group = "audio_encoder"
+        elif name.startswith("fusion."):
+            group = "fusion"
+        elif name.startswith(("geometry.", "geo_fusion.")):
+            group = "geometry"
+        elif name.startswith("norm."):
+            group = "image_encoder"  # 分类前的顶层 LayerNorm，沿用改造前的归属
         else:
-            group = "image_encoder"  # 顶层 norm 等参数归入图像编码器组
+            raise ValueError(
+                f"参数 {name!r} 没有对应的优化器组：请先在 build_optimizer_organ "
+                "的分组表里补一项，不要让它悄悄落入编码器组"
+            )
 
         decay = "no_decay" if _is_no_decay_param(name) else "decay"
         buckets[f"{group}_{decay}"].append(param)
@@ -211,6 +318,14 @@ def build_optimizer_organ(model, config, logger=None):
         ("classifier_no_decay", classifier_lr, 0.0),
         ("organ_decay", organ_lr, weight_decay),
         ("organ_no_decay", organ_lr, 0.0),
+        ("audio_backbone_decay", audio_backbone_lr, weight_decay),
+        ("audio_backbone_no_decay", audio_backbone_lr, 0.0),
+        ("audio_encoder_decay", audio_encoder_lr, weight_decay),
+        ("audio_encoder_no_decay", audio_encoder_lr, 0.0),
+        ("fusion_decay", fusion_lr, weight_decay),
+        ("fusion_no_decay", fusion_lr, 0.0),
+        ("geometry_decay", geometry_lr, weight_decay),
+        ("geometry_no_decay", geometry_lr, 0.0),
     ]
 
     param_groups = []
@@ -388,6 +503,44 @@ def segmentation_loss(seg_logits, target_ids, dice_weight: float = 1.0):
 # 训练 / 验证循环
 # ---------------------------------------------------------------------------
 
+def _extra_modalities_on_device(batch, device):
+    """取出可选模态（音频 / 几何量）并送到设备。
+
+    Args:
+        batch: 数据层产出的 batch 字典；含有哪些键由 ``data.modalities`` 与
+            ``model.geometry.mode`` 决定。
+        device: 目标设备。
+
+    Returns:
+        ``(audio, geometry)``：未请求的模态为 ``None``（模型会据此报错，缺键不该静默）。
+    """
+    audio = batch.get("audio")
+    geometry = batch.get("geometry")
+    return (
+        audio.to(device, non_blocking=True) if audio is not None else None,
+        geometry.to(device, non_blocking=True) if geometry is not None else None,
+    )
+
+
+def geo_fusion_norm(model) -> float:
+    """``geo_fusion`` 权重的范数，用于观察几何支线到底长出来没有。
+
+    Args:
+        model: :class:`ImageOrganMultiheadClassifier`。
+
+    Returns:
+        权重范数（float）；本 run 没有几何支线时返回 ``NaN``，日志里据此区分「支线没开」
+        与「支线开着但没学动」。
+
+    Note:
+        零初始化让第 0 步恒为 0：这个数字一直停在 0 就说明几何没被用上，是最廉价的诊断。
+    """
+    geo_fusion = getattr(model, "geo_fusion", None)
+    if geo_fusion is None:
+        return float("nan")
+    return float(geo_fusion.weight.norm().item())
+
+
 def train_one_epoch_organ(
     model,
     loader,
@@ -428,6 +581,7 @@ def train_one_epoch_organ(
         前向路径——不要在训练循环里手工切成 3 通道，那会让两条路径的代码分叉。
         验证集 ``loss`` 只含分类部分（与 `img baseline` / kd 同一口径，保证选模与 loss 曲线
         可比），因此 train/val 的 ``loss`` 量级不相等。
+        音频与几何量按 batch 里的键直接透传：模型建了哪条支线就必需哪个键，缺键在那里报错。
     """
     model.train()
     total_loss = 0.0
@@ -453,7 +607,13 @@ def train_one_epoch_organ(
 
         optimizer.zero_grad(set_to_none=True)
 
-        outputs = model(image, classification_task=classification_task)
+        audio, geometry = _extra_modalities_on_device(batch, device)
+        outputs = model(
+            image,
+            classification_task=classification_task,
+            audio=audio,
+            geometry=geometry,
+        )
         loss_dict = criterion(
             logits=outputs["logits"],
             labels=labels,
@@ -520,6 +680,8 @@ def train_one_epoch_organ(
             total_organ_dice[organ] / seen if seen else float("nan")
         )
     result.update({k: v / n for k, v in total_task_loss.items()})
+    # 几何支线强度：只进日志，不参与选模（与 seg_dice 同口径）
+    result["geo_fusion_norm"] = geo_fusion_norm(model)
     return result
 
 
@@ -553,6 +715,7 @@ def evaluate_segmentation(
 
         训练期日志里的 ``seg_dice``（无后缀）是**软** Dice，只用来看损失趋势；这里的是
         ``argmax`` 后的**硬** Dice，两者不可混着比（名字也不同，以免读图时误判）。
+        音频/几何量必须一并传入：带音频支线的模型在缺 ``audio`` 时会直接报错。
     """
     model.eval()
     per_organ_sum = {organ: 0.0 for organ in range(1, NUM_ORGANS + 1)}
@@ -565,7 +728,13 @@ def evaluate_segmentation(
         image = batch["image"].to(device, non_blocking=True)
         target_ids = segmentation_targets(image)
 
-        outputs = model(image, classification_task=classification_task)
+        audio, geometry = _extra_modalities_on_device(batch, device)
+        outputs = model(
+            image,
+            classification_task=classification_task,
+            audio=audio,
+            geometry=geometry,
+        )
         seg_logits = outputs["seg_logits"]
         n, t, classes, height, width = seg_logits.shape
         flat_logits = seg_logits.reshape(n * t, classes, height, width)
@@ -593,6 +762,82 @@ def evaluate_segmentation(
         if seen:
             present.append(value)
     result["seg_dice_hard"] = float(np.mean(present)) if present else float("nan")
+    return result
+
+
+@torch.no_grad()
+def evaluate_organ(model, loader, criterion, device, classification_task="", name="val"):
+    """验证循环：返回 loss / cls_loss / 逐头 loss / 准确率，以及整集累积的 macro-F1。
+
+    Args:
+        model: :class:`ImageOrganMultiheadClassifier`；内部切 ``eval()``，不负责切回训练态。
+        loader: 验证 DataLoader；迭代顺序即传入 DataFrame 的行序。
+        criterion: :class:`BuildLoss` 实例（只算分类部分）。
+        device: 推理设备。
+        classification_task: 空串表示四头多任务，否则为单任务名。
+        name: tqdm 进度条前缀。
+
+    Returns:
+        ``{"loss", "cls_loss", "acc", "f1", ...逐头 loss}``；``f1`` 为
+        ``{<task>: macro_f1, "mean": 四头未加权平均}``。
+
+    Note:
+        与 ``train_img_baseline.evaluate`` 逐行对齐，唯一差别是额外把音频与几何量传给模型。
+        **不能直接用 baseline 那个**：它只传 ``image``，带音频支线的模型要么报错，要么（若
+        支线被设为可选）静默变成一个“只靠图像”的验证指标，而它正是选模依据。
+        ``loss`` 与 ``acc`` 按样本数加权，``f1`` 必须整集累积后算一次（逐 batch 平均会让
+        小类别被重复计权）。
+    """
+    model.eval()
+    total_loss = 0.0
+    total_cls_loss = 0.0
+    total_task_loss = {k: 0.0 for k in _TASK_LOSS_KEYS}
+    total_acc = {"mean": 0.0}
+    f1_buffers = new_f1_buffers()
+    n = 0
+
+    for batch in tqdm(loader, desc=name, leave=False):
+        image = batch["image"].to(device, non_blocking=True)
+        labels = move_labels_to_device(batch["labels"], device)
+
+        audio, geometry = _extra_modalities_on_device(batch, device)
+        outputs = model(
+            image,
+            classification_task=classification_task,
+            audio=audio,
+            geometry=geometry,
+        )
+        logits = outputs["logits"]
+
+        loss_dict = criterion(
+            logits=logits,
+            labels=labels,
+            visual_flat=outputs.get("pooled_embedding"),
+            audio_flat=None,
+            classification_task=classification_task,
+        )
+        loss = loss_dict["loss"]
+
+        bs = image.size(0)
+        total_loss += loss.item() * bs
+        total_cls_loss += loss_dict.get("cls_loss", torch.tensor(0.0)).item() * bs
+        for k in _TASK_LOSS_KEYS:
+            if k in loss_dict:
+                total_task_loss[k] += loss_dict[k].item() * bs
+        batch_acc = compute_accuracy(logits, labels, classification_task)
+        for k in batch_acc:
+            total_acc.setdefault(k, 0.0)
+            total_acc[k] += batch_acc[k] * bs
+        collect_predictions_for_f1(logits, labels, classification_task, f1_buffers)
+        n += bs
+
+    result = {
+        "loss": total_loss / n,
+        "cls_loss": total_cls_loss / n,
+        "acc": {k: v / n for k, v in total_acc.items()},
+        "f1": finalize_f1_scores(f1_buffers, classification_task),
+    }
+    result.update({k: v / n for k, v in total_task_loss.items()})
     return result
 
 
@@ -640,14 +885,17 @@ def main():
             "请留空（多任务）或改用 manner/place/voicing。"
         )
 
-    # 训练与验证都要 GT mask（分割监督 + 硬 Dice），推理只用图像：三者就是模态声明
+    # 分割 GT 从 ``image`` 的后 4 通道还原：``data.add_mask`` 为假时根本没有 GT，训练无从谈起
+    if not resolve_add_mask(config):
+        raise ValueError(
+            "img_organ 需要 data.add_mask: true：分割损失的目标是从 image 后 4 个通道"
+            "（器官 one-hot）还原的，add_mask 为假时训练无从谈起"
+        )
+
+    # 模态按模型开关自检：train/val 恒需 mask（分割 GT），eval 的 mask 只由几何支线引入
     check_pipeline_modalities(
         config,
-        {
-            "train": {"image", "mask"},
-            "val": {"image", "mask"},
-            "eval": {"image"},
-        },
+        resolve_organ_required_modalities(config),
         "train_img_organ.py",
     )
 
@@ -666,7 +914,12 @@ def main():
         config=config,
         config_path=args.config,
     )
-    logger.info(f"Pipeline: {PIPELINE_NAME}（训练期 mask 只做分割监督，推理只用图像）")
+    deployable = model_params["audio"] is None and model_params["geometry"]["mode"] == "none"
+    logger.info(
+        f"Pipeline: {PIPELINE_NAME}"
+        + ("（训练期 mask 只做分割监督，推理只用图像）" if deployable else
+           "（教师模式：推理也要音频/几何量，指标不可与可部署流水线并列比较）")
+    )
     logger.info(f"Config loaded from {args.config}")
     logger.info(f"Using device: {device}")
 
@@ -697,6 +950,27 @@ def main():
         f"detach_maps={model_params['detach_maps']} eps={model_params['organ_eps']} "
         f"names={list(model_params['organ_names'])}"
     )
+    # 音频/几何支线的结构摘要：同名实验可能因开关不同而完全不可比，日志必须能回溯
+    fusion_cfg = model_params["organ_fusion"]
+    if fusion_cfg["enabled"]:
+        logger.info(
+            f"Audio fusion: fusion_type={fusion_cfg['fusion_type']} "
+            f"fusion_dim={fusion_cfg['fusion_dim']} "
+            f"backbone={model_params['audio']['backbone'].get('model_name')} "
+            f"freeze_transformer_layers="
+            f"{model_params['audio']['backbone'].get('freeze_transformer_layers', 0)}"
+        )
+    else:
+        logger.info("Audio fusion: 关闭（model.organ_fusion.enabled=false）")
+    geo_cfg = model_params["geometry"]
+    if geo_cfg["mode"] == "fuse":
+        logger.info(
+            f"Geometry: mode=fuse feature_dim={geo_cfg['feature_dim']} "
+            f"hidden_dim={geo_cfg['hidden_dim']} velocity={geo_cfg['velocity']} "
+            f"dist_topk={geo_cfg['dist_topk']}（零初始化残差加在融合特征上）"
+        )
+    else:
+        logger.info(f"Geometry: mode={geo_cfg['mode']}（无几何支线）")
     logger.info(
         "Modalities: "
         + ", ".join(
@@ -815,9 +1089,12 @@ def main():
                 f"dice={train_log['seg_dice']:.3f}) "
                 f"acc={train_log['acc']['mean']:.3f}"
             )
+            # 几何支线强度：无支线时是 NaN，直接不打印（不占日志宽度）
+            if not np.isnan(train_log["geo_fusion_norm"]):
+                log_msg += f" | geo|W|={train_log['geo_fusion_norm']:.4f}"
 
             if epoch % 5 == 0 or epoch == num_epochs - 1:
-                val_log = evaluate(
+                val_log = evaluate_organ(
                     model, val_loader, criterion, device,
                     classification_task=classification_task, name="val",
                 )

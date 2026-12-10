@@ -20,7 +20,12 @@ from src.models.img_geo_model import (
 )
 from src.models.img_mask_model import ImageMaskMultiheadClassifier
 from src.models.img_only_model import ImageMultiheadClassifier
-from src.models.img_organ_model import DEFAULT_ORGAN_EPS, NUM_ORGANS, ImageOrganMultiheadClassifier
+from src.models.img_organ_model import (
+    DEFAULT_ORGAN_EPS,
+    NUM_ORGANS,
+    ImageOrganMultiheadClassifier,
+    resolve_organ_fusion_cfg,
+)
 from src.models.multiscale import resolve_ms_config
 from src.models.multimodal_fusion import AudioVisionFusionModel
 from data.splits import (
@@ -66,6 +71,10 @@ _EXPERIMENT_TO_FAMILY: dict[str, str] = {
     "img_geo_only":                       "image_mask",
     # 训练期用 mask 做分割监督、推理只用图像（可部署）：器官 masked pooling
     "img_organ_ResNet50":                 "image_organ",
+    # 教师模式：同一模型加上音频（+ 几何量）支线，推理也要音频/mask，不可部署
+    "img_organ_audio_geo":                "image_organ",
+    "img_organ_audio":                    "image_organ",
+    "img_organ_geo":                      "image_organ",
     "multimodal_fusion_concat":           "multimodal_fusion",
     "multimodal_fusion_gated":            "multimodal_fusion",
     "multimodal_fusion_cross_attn":       "multimodal_fusion",
@@ -477,12 +486,13 @@ def _build_image_organ_model(
     classification_task: str,
     device: torch.device,
 ) -> ImageOrganMultiheadClassifier:
-    """构建 img_organ（图像 + 预测软 mask）流水线的推理副本。
+    """构建 img_organ（图像 + 预测软 mask，可选音频/几何支线）流水线的推理副本。
 
     Args:
         config: checkpoint 内嵌配置；除图像族的键外还读 ``model.organ.*``（``organ_pooling`` /
-            ``detach_maps`` / ``eps`` / ``names``）。器官数固定为 4（``NUM_ORGANS``，与
-            ``data.mask_values`` 的长度一致；训练侧启动时已校验过）。
+            ``detach_maps`` / ``eps`` / ``names``）、``model.organ_fusion``、
+            ``model.audio_backbone`` / ``audio_encoder`` 与 ``model.geometry``。器官数固定为 4
+            （``NUM_ORGANS``，与 ``data.mask_values`` 的长度一致；训练侧启动时已校验过）。
         classification_task: ``""`` 表示四头多任务，否则为单任务名。
         device: 建好模型随手 ``.to(device)``。
 
@@ -491,12 +501,15 @@ def _build_image_organ_model(
         :func:`_load_state` 严格加载。
 
     Note:
-        多尺度三个键由 :func:`_image_model_kwargs` 与训练侧共用同一解析入口，所以这里只补
-        ``organ.*``。器官名字符串从 config 原样拼过来：它不参与参数形状，但缺失时模型的
-        校验（名字数必须等于器官数）会让严格加载前就报错。
+        多尺度三个键由 :func:`_image_model_kwargs` 与训练侧共用同一解析入口，器官/音频/几何
+        的键则由本函数补齐，取值来源与 ``train_img_organ.resolve_organ_model_params`` 同源
+        ——两边任一处不同构都只会在 ``load_state_dict`` 时才暴露。
+        音频开关关闭时 ``audio=None``，模型因此不建任何音频参数（旧 ckpt 严格加载不受影响）。
     """
     kwargs = _image_model_kwargs(config, classification_task)
-    organ_cfg = (config.get("model") or {}).get("organ") or {}
+    model_cfg = config.get("model") or {}
+    organ_cfg = model_cfg.get("organ") or {}
+    fusion_cfg = resolve_organ_fusion_cfg(model_cfg.get("organ_fusion"))
     kwargs.update(
         {
             "organ_pooling": bool(organ_cfg.get("organ_pooling", True)),
@@ -504,6 +517,16 @@ def _build_image_organ_model(
             "organ_eps": float(organ_cfg.get("eps", DEFAULT_ORGAN_EPS)),
             "num_organs": NUM_ORGANS,
             "organ_names": organ_cfg.get("names") or None,
+            "organ_fusion": fusion_cfg,
+            "audio": (
+                {
+                    "backbone": model_cfg.get("audio_backbone") or {},
+                    "encoder": model_cfg.get("audio_encoder") or {},
+                }
+                if fusion_cfg["enabled"]
+                else None
+            ),
+            "geometry": resolve_geometry_config(model_cfg.get("geometry")),
         }
     )
     return ImageOrganMultiheadClassifier(**kwargs).to(device)
@@ -609,15 +632,25 @@ def _required_eval_modalities(config: dict, model_family: str) -> set[str] | Non
         ``image_mask`` 族（E1 / G0 / E2 / 图像+几何量）是否要读 mask 取决于配置：
         ``add_mask`` 为真（拼通道）或 ``model.geometry.mode != "none"``（算几何量）才需要；
         两者都不成立时 mask 只是多余模态——退化为 img baseline，不报错（下层会告警）。
+        ``image_organ`` 族的音频与 mask 同理是**动态**的：音频由 ``organ_fusion.enabled``
+        决定，mask 只由几何支线引入（分割损失在评估阶段不参与，后 4 通道可缺）。
     """
     base = _FAMILY_REQUIRED_MODALITIES.get(model_family)
     if base is None:
         return None
+    model_cfg = config.get("model") or {}
+    if model_family == "image_organ":
+        need = set(base)
+        if resolve_organ_fusion_cfg(model_cfg.get("organ_fusion"))["enabled"]:
+            need.add("audio")
+        if resolve_geometry_mode(model_cfg.get("geometry")) != "none":
+            need.add("mask")
+        return need
     if model_family != "image_mask":
         return set(base)
 
     add_mask = resolve_add_mask(config)
-    mode = resolve_geometry_mode((config.get("model") or {}).get("geometry"))
+    mode = resolve_geometry_mode(model_cfg.get("geometry"))
     need = {"image"}
     if add_mask or mode != "none":
         need.add("mask")
@@ -743,14 +776,17 @@ def _forward(
         # 因此与 image 族同一路调用；不能只传 3 通道灰度图，模型会因通道数不符而报错。
         # image_organ 族反过来：训练期可能给 7 通道，模型内部只取前 3 通道，评估期
         # data.modalities.eval 不含 mask 时给 3 通道，两种情况输出相同。
-        # geometry 键只在 model.geometry.mode != "none" 时存在（数据层按 ckpt config 决定）：
-        # 存在就传（G0 / E2），不存在就不传（E1 / 普通图像流水线）；「是否需要几何量」由模型
-        # 自己判断（G0 与 fused 模型都会在缺键时报错）。
+        # 可选模态按**模型能力**（是否真建了该支线）而不是 batch 是否带键决定：
+        # image 族没有这些形参，把 geometry/audio 传进去只会得到一个语义模糊的 TypeError。
+        # 反过来，「模型建了支线但 batch 缺键」不在这里拦——留给模型抛那一条指向
+        # data.modalities 的报错，信息更准。
         image = batch["image"].to(device)
-        geometry = batch.get("geometry")
-        if geometry is not None:
-            return model(image=image, geometry=geometry.to(device))
-        return model(image=image)
+        kwargs = {}
+        if getattr(model, "geometry", None) is not None and batch.get("geometry") is not None:
+            kwargs["geometry"] = batch["geometry"].to(device)
+        if getattr(model, "audio_branch", None) is not None and batch.get("audio") is not None:
+            kwargs["audio"] = batch["audio"].to(device)
+        return model(image=image, **kwargs)
 
     if model_family == "multimodal_fusion":
         image = batch["image"].to(device)
@@ -966,6 +1002,20 @@ def run_inference(
         print(f"[inference] geometry geo_mode={geo_mode}")
 
     # ── Test data ────────────────────────────────────────────────────────────
+    # 同名实验可能因音频/几何开关不同而结构完全不同，写进 meta 才能事后区分
+    organ_fusion_info = None
+    if model_family == "image_organ":
+        fusion_cfg = resolve_organ_fusion_cfg(
+            (config.get("model") or {}).get("organ_fusion")
+        )
+        organ_fusion_info = {
+            "audio_enabled": fusion_cfg["enabled"],
+            "fusion_type": fusion_cfg["fusion_type"] if fusion_cfg["enabled"] else None,
+            "geometry_mode": resolve_geometry_mode(
+                (config.get("model") or {}).get("geometry")
+            ),
+        }
+        print(f"[inference] image_organ 支线: {organ_fusion_info}")
     # TIMIT 必须走专用 dataloader：它的图像命名不匹配基类的取邻帧正则
     test_df = _get_test_dataframe(config, mode, timit_root, timit_subjects)
     if mode == TIMIT_MODE:
@@ -1030,6 +1080,8 @@ def run_inference(
         "mask_mode":           mask_mode if model_family == "image_mask" else None,
         # 几何支线的诊断开关（无支线的模型为 None），与 mask_mode 同口径
         "geo_mode":            geo_mode if hasattr(model, "geo_mode") else None,
+        # image_organ 族的音频/几何开关（其它族为 None）
+        "organ_fusion":        organ_fusion_info,
         "experiment_name":     (
             config.get("experiment_name")
             or config.get("experiment", {}).get("name")
